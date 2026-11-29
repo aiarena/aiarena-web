@@ -205,14 +205,14 @@ export default function MatchInfo(props: MatchDecalProps) {
           {mp1 && (
             <div className="font-medium flex flex-col items-center md:items-start gap-1 min-w-0">
               <>
-                <a
-                  href={reverseUrl("bot", {
+                <Link
+                  to={reverseUrl("bot", {
                     pk: getIDFromBase64(mp1.id, "BotType"),
                   })}
                   className="text-white hover:text-customGreen truncate max-w-[180px] sm:max-w-xs text-xl"
                 >
                   {formatWinnerName(winner?.name, mp1.name)}
-                </a>
+                </Link>
                 {p1 && (
                   <div className="flex items-center gap-1 mb-4 text-lg">
                     <span className={getEloClass(p1.eloChange)}>
@@ -252,14 +252,14 @@ export default function MatchInfo(props: MatchDecalProps) {
           <div className="font-medium flex flex-col items-center md:items-end gap-1 min-w-0">
             {mp2 && (
               <>
-                <a
-                  href={reverseUrl("bot", {
+                <Link
+                  to={reverseUrl("bot", {
                     pk: getIDFromBase64(mp2.id, "BotType"),
                   })}
                   className="text-white hover:text-customGreen truncate max-w-[180px] sm:max-w-xs text-xl"
                 >
                   {formatWinnerName(winner?.name, mp2.name)}
-                </a>
+                </Link>
                 {p2 && (
                   <div className="flex items-center gap-1 mb-4 text-lg">
                     <span className={getEloClass(p2.eloChange)}>

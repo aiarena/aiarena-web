@@ -70,14 +70,14 @@ export default function MatchInfo(props: MatchInfoProps) {
           <dt className="w-32 text-gray-400">Assigned To</dt>
           <dd>
             {match.assignedTo?.username ? (
-              <a
-                href={reverseUrl("arenaclient", {
+              <Link
+                to={reverseUrl("arenaclient", {
                   pk: getIDFromBase64(match.assignedTo.id, "UserType"),
                 })}
                 className="text-customGreen hover:underline"
               >
                 {match.assignedTo.username}
-              </a>
+              </Link>
             ) : (
               "--"
             )}
