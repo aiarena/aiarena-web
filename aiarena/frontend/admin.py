@@ -21,6 +21,7 @@ from aiarena.core.models import (
     CompetitionBotMapStats,
     CompetitionBotMatchupStats,
     CompetitionParticipation,
+    Email,
     Map,
     MapPool,
     Match,
@@ -661,6 +662,14 @@ class TagAdmin(admin.ModelAdmin):
         "name",
     )
     search_fields = ("name",)
+
+
+@admin.register(Email)
+class EmailAdmin(admin.ModelAdmin):
+    list_display = ("id", "subject", "sent_to", "requested_at", "sent_at")
+    list_filter = ("requested_at", ("sent_at", admin.EmptyFieldListFilter))
+    search_fields = ("subject", "sent_to")
+    readonly_fields = ("subject", "sent_to", "requested_at", "sent_at")
 
 
 @admin.register(TemporaryUpload)

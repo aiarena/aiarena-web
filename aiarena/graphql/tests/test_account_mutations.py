@@ -11,7 +11,7 @@ import pytest
 from discord_bind.models import DiscordUser
 from registration.models import RegistrationProfile
 
-from aiarena.core.models import WebsiteUser
+from aiarena.core.models import Email, WebsiteUser
 from aiarena.core.tasks import send_email
 from aiarena.core.tests.base import GraphQLTest
 from aiarena.core.utils import camel_case
@@ -222,9 +222,12 @@ class TestRegister(GraphQLTest):
         queued = delay.call_args.args[0]
         assert queued.to == ["newbie@example.com"]
 
+        assert Email.objects.get().sent_at is None
+
         send_email(queued)
         profile = RegistrationProfile.objects.get(user__username="newbie")
         assert reverse("registration_activate", args=[profile.activation_key]) in mailoutbox[0].body
+        assert Email.objects.get().sent_at is not None
 
     def test_mismatched_passwords_are_rejected(self, db, mailoutbox):
         self.mutate(
