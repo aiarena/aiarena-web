@@ -2,9 +2,10 @@ import datetime
 
 from django import forms
 from django.contrib import admin, messages
-from django.db.models import Q, Sum
+from django.db.models import F, Q, Sum
 from django.http import HttpResponseRedirect
 from django.utils.safestring import mark_safe
+from django.utils.timezone import localtime
 
 from wiki.editors import getEditor
 from wiki.models import ArticleRevision
@@ -666,10 +667,35 @@ class TagAdmin(admin.ModelAdmin):
 
 @admin.register(Email)
 class EmailAdmin(admin.ModelAdmin):
-    list_display = ("id", "subject", "sent_to", "requested_at", "sent_at")
+    list_display = ("id", "subject", "sent_to", "requested", "sent", "time_to_send")
     list_filter = ("requested_at", ("sent_at", admin.EmptyFieldListFilter))
     search_fields = ("subject", "sent_to")
-    readonly_fields = ("subject", "sent_to", "requested_at", "sent_at")
+    fields = ("subject", "sent_to", "requested", "sent", "time_to_send")
+    readonly_fields = fields
+
+    def get_queryset(self, request):
+        # Annotated so the column can be sorted on.
+        return super().get_queryset(request).annotate(_time_to_send=F("sent_at") - F("requested_at"))
+
+    # The admin's default date format drops seconds, and the gap between
+    # requested and sent is usually only seconds long.
+    @staticmethod
+    def _with_seconds(value):
+        return localtime(value).strftime("%Y-%m-%d %H:%M:%S") if value else None
+
+    @admin.display(description="Requested at", ordering="requested_at")
+    def requested(self, obj):
+        return self._with_seconds(obj.requested_at)
+
+    @admin.display(description="Sent at", ordering="sent_at")
+    def sent(self, obj):
+        return self._with_seconds(obj.sent_at)
+
+    @admin.display(description="Time to send (s)", ordering="_time_to_send")
+    def time_to_send(self, obj):
+        if obj.sent_at is None:
+            return None
+        return f"{(obj.sent_at - obj.requested_at).total_seconds():.1f}"
 
 
 @admin.register(TemporaryUpload)
