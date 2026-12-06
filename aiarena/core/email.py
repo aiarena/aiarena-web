@@ -1,4 +1,7 @@
+from functools import partial
+
 from django.core.mail.backends.base import BaseEmailBackend
+from django.db import transaction
 
 
 class CeleryEmailBackend(BaseEmailBackend):
@@ -12,11 +15,17 @@ class CeleryEmailBackend(BaseEmailBackend):
     """
 
     def send_messages(self, email_messages):
+        from aiarena.core.models import Email
         from aiarena.core.tasks import send_email  # tasks imports Celery/Redis; keep that out of import time
 
         for message in email_messages:
+            emails = Email.objects.bulk_create(
+                Email(subject=message.subject, sent_to=address) for address in message.recipients()
+            )
             # The message is pickled onto the queue; its connection (this
             # backend) isn't needed by, and doesn't belong in, the worker.
             message.connection = None
-            send_email.delay(message)
+
+            message.aiarena_email_ids = [email.id for email in emails]
+            transaction.on_commit(partial(send_email.delay, message))
         return len(email_messages)
