@@ -29,6 +29,15 @@ only renders the errors it gets back — don't re-implement password rules here.
   so the forms can't be used to discover who is registered. Keep it that way
   when touching the copy.
 
+- **Sign-in says "not activated" only after the right password.** For a
+  never-activated account, a wrong password still gets the generic "incorrect
+  username or password", so the distinction reveals nothing to someone who
+  doesn't already control the account. With the right password, sign-in
+  doesn't log in but redirects (the backend still picks where) to either the
+  not-activated page, with the same resend form as "Resend activation", or,
+  once the activation window has passed, a page pointing to an admin on
+  Discord. Expired accounts get no resend.
+
 - **An activation key works once.** The activation page fires its mutation on
   arrival and must fire it exactly once — React StrictMode mounts twice in
   development, and a second call would turn a successful activation into an

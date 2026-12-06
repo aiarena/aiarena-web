@@ -1,9 +1,12 @@
 import re
+from datetime import timedelta
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth import get_user
 from django.contrib.auth.tokens import default_token_generator
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
@@ -30,6 +33,7 @@ class TestPasswordSignIn(GraphQLTest):
     mutation = """
         mutation ($input: PasswordSignInInput!) {
             passwordSignIn(input: $input) {
+                redirectTo
                 errors {
                     messages
                     field
@@ -57,6 +61,43 @@ class TestPasswordSignIn(GraphQLTest):
         )
 
         assert not get_user(self.last_query_client).is_authenticated
+
+    def test_unactivated_account_with_the_right_password_is_sent_to_resend(self, pending_registration):
+        """Instead of "incorrect password", so the user is offered a fresh activation email."""
+        data = self.mutate(variables={"input": {"username": "newbie", "password": "a-Strong-pass-123"}})
+
+        assert data["passwordSignIn"]["redirectTo"] == reverse("registration_not_activated")
+        assert not get_user(self.last_query_client).is_authenticated
+
+    def test_expired_unactivated_account_is_sent_to_ask_an_admin(self, pending_registration):
+        pending_registration.date_joined = timezone.now() - timedelta(days=settings.ACCOUNT_ACTIVATION_DAYS + 1)
+        pending_registration.save()
+
+        data = self.mutate(variables={"input": {"username": "newbie", "password": "a-Strong-pass-123"}})
+
+        assert data["passwordSignIn"]["redirectTo"] == reverse("registration_expired")
+        assert not get_user(self.last_query_client).is_authenticated
+
+    def test_unactivated_account_with_a_wrong_password_gets_the_generic_error(self, pending_registration):
+        """Only someone who knows the password learns the account is unactivated."""
+        data = self.mutate(
+            expected_validation_errors={"__all__": ["Incorrect username or password"]},
+            variables={"input": {"username": "newbie", "password": "wrong"}},
+        )
+
+        assert data["passwordSignIn"]["redirectTo"] is None
+
+    def test_deactivated_account_is_not_offered_activation(self, user):
+        """An account switched off after it was in use is not awaiting activation."""
+        user.is_active = False
+        user.save()
+
+        data = self.mutate(
+            expected_validation_errors={"__all__": ["Incorrect username or password"]},
+            variables={"input": {"username": "billy", "password": "guest"}},
+        )
+
+        assert data["passwordSignIn"]["redirectTo"] is None
 
 
 class TestPasswordSignInRedirect(GraphQLTest):
@@ -305,6 +346,19 @@ class TestResendActivationEmail(GraphQLTest):
     def test_unknown_address_reports_success_without_sending(self, db, mailoutbox):
         """Same response as for a real address, so it can't be used to probe accounts."""
         self.mutate(variables={"input": {"email": "nobody@example.com"}})
+        assert mailoutbox == []
+
+    def test_active_account_gets_nothing(self, user, mailoutbox):
+        self.mutate(variables={"input": {"email": user.email}})
+        assert mailoutbox == []
+
+    def test_expired_account_gets_nothing(self, pending_registration, mailoutbox):
+        """Past the window, an admin activates the account instead."""
+        pending_registration.date_joined = timezone.now() - timedelta(days=settings.ACCOUNT_ACTIVATION_DAYS + 1)
+        pending_registration.save()
+
+        self.mutate(variables={"input": {"email": pending_registration.email}})
+
         assert mailoutbox == []
 
 
