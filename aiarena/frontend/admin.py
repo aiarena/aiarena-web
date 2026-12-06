@@ -337,6 +337,7 @@ class CompetitionAdmin(admin.ModelAdmin):
         "date_closed",
         "status",
         "max_active_rounds",
+        "scheduling_weight",
         "interest",
     )
 
