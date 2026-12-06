@@ -81,8 +81,10 @@ urlpatterns = [  # todo: replace usage of url with path for all these
     path("accounts/logout/", auth_views.LogoutView.as_view(), name="logout"),
     path("accounts/register/", core_views.frontend, name="registration_register"),
     path("accounts/register/complete/", core_views.frontend, name="registration_complete"),
-    # `resend/` must precede the `<activation_key>` catch.
+    # `resend/`, `pending/` and `expired/` must precede the `<activation_key>` catch.
     path("accounts/activate/resend/", core_views.frontend, name="registration_resend_activation"),
+    path("accounts/activate/pending/", core_views.frontend, name="registration_not_activated"),
+    path("accounts/activate/expired/", core_views.frontend, name="registration_expired"),
     path("accounts/activate/<activation_key>/", core_views.frontend, name="registration_activate"),
     path("accounts/password_reset/", core_views.frontend, name="password_reset"),
     path("accounts/reset/<uidb64>/<token>/", core_views.frontend, name="password_reset_confirm"),

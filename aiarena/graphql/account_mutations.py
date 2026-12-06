@@ -15,6 +15,7 @@ from django.contrib.auth.forms import PasswordChangeForm, PasswordResetForm, Set
 from django.contrib.auth.tokens import default_token_generator
 from django.contrib.sites.shortcuts import get_current_site
 from django.shortcuts import resolve_url
+from django.urls import reverse
 from django.utils.encoding import force_str
 from django.utils.http import url_has_allowed_host_and_scheme, urlsafe_base64_decode
 
@@ -65,6 +66,16 @@ def _safe_redirect_url(request, next_url: str | None) -> str:
     return resolve_url(settings.LOGIN_REDIRECT_URL)
 
 
+def _pending_activation(username: str, password: str) -> RegistrationProfile | None:
+    """The registration of an account that signed up but never activated, if
+    these are its credentials. Only found with the right password, so it tells
+    nobody anything about an account they don't already control."""
+    user = User.objects.filter(username=username, is_active=False).first()
+    if user is None or not user.check_password(password):
+        return None
+    return RegistrationProfile.objects.filter(user=user, activated=False).first()
+
+
 class PasswordSignIn(CleanedInputMutation):
     # Computed by the server, not an object the client could fetch: the
     # frontend navigates here unconditionally after a successful sign-in.
@@ -83,6 +94,14 @@ class PasswordSignIn(CleanedInputMutation):
             password=input_object.password,
         ):
             login(request=info.context, user=user)
+        elif profile := _pending_activation(input_object.username, input_object.password):
+            # Not signed in: sent where they can get the account activated,
+            # rather than told the password is wrong.
+            expired = profile.activation_key_expired()
+            return cls(
+                errors=[],
+                redirect_to=reverse("registration_expired" if expired else "registration_not_activated"),
+            )
         else:
             return cls(errors=_error("Incorrect username or password"))
 
@@ -180,7 +199,9 @@ class ResendActivationEmailInput(CleanedInputType):
 
 class ResendActivationEmail(CleanedInputMutation):
     """Resend the activation link. Always reports success, so the response
-    doesn't reveal whether an address is registered."""
+    doesn't reveal whether an address is registered.
+
+    Nothing is sent once the account's activation window has passed."""
 
     class Meta:
         input_class = ResendActivationEmailInput

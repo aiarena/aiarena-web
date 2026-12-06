@@ -41,6 +41,8 @@ import RegisterPage from "./_pages/Account/RegisterPage";
 import RegistrationCompletePage from "./_pages/Account/RegistrationCompletePage";
 import ActivateAccountPage from "./_pages/Account/ActivateAccountPage";
 import ResendActivationPage from "./_pages/Account/ResendActivationPage";
+import AccountNotActivatedPage from "./_pages/Account/AccountNotActivatedPage";
+import ActivationExpiredPage from "./_pages/Account/ActivationExpiredPage";
 import PasswordResetPage from "./_pages/Account/PasswordResetPage";
 import PasswordResetConfirmPage from "./_pages/Account/PasswordResetConfirmPage";
 import PasswordChangePage from "./_pages/Account/PasswordChangePage";
@@ -79,6 +81,11 @@ export default function App() {
             element={<RegistrationCompletePage />}
           />
           <Route path="activate/resend" element={<ResendActivationPage />} />
+          <Route
+            path="activate/pending"
+            element={<AccountNotActivatedPage />}
+          />
+          <Route path="activate/expired" element={<ActivationExpiredPage />} />
           <Route
             path="activate/:activationKey"
             element={<ActivateAccountPage />}
