@@ -398,7 +398,7 @@ Resources:
         Ref: RedisSubnetGroup
       ClusterName: !var project_name
       Engine: redis
-      EngineVersion: 6.x
+      EngineVersion: "7.1"
       NumCacheNodes: 1
       Port: 6379
       PreferredAvailabilityZone: eu-central-1a
