@@ -9,7 +9,7 @@ from aiarena.core.storage import bulk_delete
 class Command(BaseCommand):
     help = (
         "Permanently deletes a competition, along with all its rounds, matches, participations, "
-        "and any associated replay files, arena client logs and match logs in storage. "
+        "and any associated replay files, arena client logs, match logs and graphs in storage. "
         "This action cannot be undone."
     )
 
@@ -57,7 +57,7 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.WARNING(
                 "This will also delete all of the rounds, matches and participations listed above, "
-                "along with their replay files, arena client logs and match logs in storage. "
+                "along with their replay files, arena client logs, match logs and graphs in storage. "
                 "This action cannot be undone."
             )
         )
@@ -100,6 +100,9 @@ class Command(BaseCommand):
             "Replay files": self._file_names(results, "replay_file"),
             "Arena client logs": self._file_names(results, "arenaclient_log"),
             "Match logs": self._file_names(participations, "match_log"),
+            "ELO graphs": self._file_names(competition.participations, "elo_graph"),
+            "ELO update plots": self._file_names(competition.participations, "elo_graph_update_plot"),
+            "Win rate graphs": self._file_names(competition.participations, "winrate_vs_duration_graph"),
         }
 
     def _file_names(self, queryset, field_name):

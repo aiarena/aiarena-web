@@ -4,6 +4,7 @@ from io import StringIO
 from unittest import mock
 
 from django.core import serializers
+from django.core.files.base import ContentFile
 from django.core.management import CommandError, call_command
 from django.test import TransactionTestCase
 from django.utils import timezone
@@ -284,6 +285,34 @@ class ManagementCommandTests(MatchReadyMixin, TransactionTestCase):
 
         self.assertIn(f"Competition {competition.id} (Competition 1) deleted.", out.getvalue())
         self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+
+    def test_deletecompetition_deletes_graphs(self):
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+        other_competition = Competition.objects.exclude(id=competition.id).first()
+
+        def save_graphs(participation):
+            graphs = [
+                participation.elo_graph,
+                participation.elo_graph_update_plot,
+                participation.winrate_vs_duration_graph,
+            ]
+            for graph in graphs:
+                graph.save("graph.png", ContentFile(b"x"), save=False)
+            participation.save()
+            return [(graph.storage, graph.name) for graph in graphs]
+
+        deleted = [file for p in competition.participations.all() for file in save_graphs(p)]
+        kept = save_graphs(other_competition.participations.first())
+        self.assertTrue(deleted)
+
+        call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        for storage, name in deleted:
+            self.assertFalse(storage.exists(name))
+        for storage, name in kept:
+            self.assertTrue(storage.exists(name))
 
     def _assert_deletecompetition_recovers_from(self, failure_patch, rounds_deleted_before_failure):
         """Run deletecompetition with a failure part-way through, then check a re-run finishes the job."""
