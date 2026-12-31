@@ -3,15 +3,13 @@ from django.db import connection, transaction
 
 from aiarena.core.exceptions import CompetitionDeletionNotAllowed
 from aiarena.core.models import Competition, CompetitionParticipation, Match, MatchParticipation, Result, Round
-
-
-PROGRESS_INTERVAL = 1000  # how many storage files to clean between progress messages
+from aiarena.core.storage import bulk_delete
 
 
 class Command(BaseCommand):
     help = (
         "Permanently deletes a competition, along with all its rounds, matches, participations, "
-        "and any associated replay files, arena client logs and match logs in storage. "
+        "and any associated replay files, arena client logs, match logs and graphs in storage. "
         "This action cannot be undone."
     )
 
@@ -39,13 +37,8 @@ class Command(BaseCommand):
         round_count = Round.objects.filter(competition=competition).count()
         match_count = Match.objects.filter(round__competition=competition).count()
         participation_count = CompetitionParticipation.objects.filter(competition=competition).count()
-        replay_file_count = Result.objects.filter(match__round__competition=competition).exclude(replay_file="").count()
-        arenaclient_log_count = (
-            Result.objects.filter(match__round__competition=competition).exclude(arenaclient_log="").count()
-        )
-        match_log_count = (
-            MatchParticipation.objects.filter(match__round__competition=competition).exclude(match_log="").count()
-        )
+        storage_files = self._storage_files(competition)
+        file_counts = {label: names.count() for label, (_, names) in storage_files.items()}
 
         self.stdout.write("You are about to PERMANENTLY DELETE the following competition:")
         self.stdout.write(f"  ID:                  {competition.id}")
@@ -58,14 +51,13 @@ class Command(BaseCommand):
         self.stdout.write(f"  Rounds:              {round_count}")
         self.stdout.write(f"  Matches:             {match_count}")
         self.stdout.write(f"  Participations:      {participation_count}")
-        self.stdout.write(f"  Replay files:        {replay_file_count}")
-        self.stdout.write(f"  Arena client logs:   {arenaclient_log_count}")
-        self.stdout.write(f"  Match logs:          {match_log_count}")
+        for label, count in file_counts.items():
+            self.stdout.write(f"  {label + ':':<21}{count}")
         self.stdout.write("")
         self.stdout.write(
             self.style.WARNING(
                 "This will also delete all of the rounds, matches and participations listed above, "
-                "along with their replay files, arena client logs and match logs in storage. "
+                "along with their replay files, arena client logs, match logs and graphs in storage. "
                 "This action cannot be undone."
             )
         )
@@ -81,7 +73,7 @@ class Command(BaseCommand):
             confirm = competition.name
 
         if confirm == competition.name:
-            self._delete_storage_files(competition)
+            self._delete_storage_files(storage_files, file_counts)
             competition_id, competition_name = competition.id, competition.name
             self._delete_rounds(competition)
             competition.delete()
@@ -100,35 +92,29 @@ class Command(BaseCommand):
             self.stdout.write(f"Deleted round {index}/{len(round_ids)}.")
             self.stdout.flush()
 
-    def _delete_storage_files(self, competition):
-        results = Result.objects.filter(match__round__competition=competition).exclude(
-            replay_file="", arenaclient_log=""
-        )
-        total_results = results.count()
-        cleaned_results = 0
-        for index, result in enumerate(results.iterator(), start=1):
-            replay_cleaned = result.clean_replay_file()
-            log_cleaned = result.clean_arenaclient_log()
-            if replay_cleaned or log_cleaned:
-                result.save()
-                cleaned_results += 1
-            self._report_progress("results", index, total_results)
-        if cleaned_results:
-            self.stdout.write(f"Cleaned up storage files for {cleaned_results} results.")
+    def _storage_files(self, competition):
+        """Maps a label for each kind of file to its storage and a queryset of the file names."""
+        results = Result.objects.filter(match__round__competition=competition)
+        participations = MatchParticipation.objects.filter(match__round__competition=competition)
+        return {
+            "Replay files": self._file_names(results, "replay_file"),
+            "Arena client logs": self._file_names(results, "arenaclient_log"),
+            "Match logs": self._file_names(participations, "match_log"),
+            "ELO graphs": self._file_names(competition.participations, "elo_graph"),
+            "ELO update plots": self._file_names(competition.participations, "elo_graph_update_plot"),
+            "Win rate graphs": self._file_names(competition.participations, "winrate_vs_duration_graph"),
+        }
 
-        participations = MatchParticipation.objects.filter(match__round__competition=competition).exclude(match_log="")
-        total_participations = participations.count()
-        cleaned_participations = 0
-        for index, participation in enumerate(participations.iterator(), start=1):
-            if participation.clean_match_log():
-                participation.save()
-                cleaned_participations += 1
-            self._report_progress("match logs", index, total_participations)
-        if cleaned_participations:
-            self.stdout.write(f"Cleaned up match logs for {cleaned_participations} participations.")
+    def _file_names(self, queryset, field_name):
+        storage = queryset.model._meta.get_field(field_name).storage
+        names = queryset.exclude(**{field_name: ""}).exclude(**{f"{field_name}__isnull": True})
+        return storage, names.values_list(field_name, flat=True)
 
-    def _report_progress(self, label, done, total):
-        if done % PROGRESS_INTERVAL == 0 or done == total:
-            self.stdout.write(f"Cleaning {label}: {done}/{total}")
-            # flush so progress shows up promptly even when stdout isn't a terminal
-            self.stdout.flush()
+    def _delete_storage_files(self, storage_files, file_counts):
+        # The rows are left pointing at the deleted files, because they're about to be deleted themselves. If we get
+        # interrupted, they're what lets a re-run find the files again.
+        for label, (storage, names) in storage_files.items():
+            for deleted in bulk_delete(storage, names.iterator(chunk_size=1000)):
+                self.stdout.write(f"{label}: deleted {deleted}/{file_counts[label]}")
+                # flush so progress shows up promptly even when stdout isn't a terminal
+                self.stdout.flush()
