@@ -356,12 +356,48 @@ class ManagementCommandTests(MatchReadyMixin, TransactionTestCase):
             calls += 1
             if calls == 2:
                 raise RuntimeError("simulated failure")
-            return bulk_delete(storage, names)
+            bulk_delete(storage, names)
 
         self._assert_deletecompetition_recovers_from(
             mock.patch.object(deletecompetition, "bulk_delete", fail_on_second_kind_of_file),
             rounds_deleted_before_failure=0,
         )
+
+    def test_deletecompetition_rerun_only_deletes_remaining_files(self):
+        participants, _ = self._generate_files_to_cleanup(6)
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+        match_logs = {p.match_log.name for p in participants}
+        self.assertEqual(len(match_logs), 12)
+        attempts = []
+        fail = True
+
+        def fail_on_third_match_log_batch(storage, names):
+            if match_logs.issuperset(names):
+                if fail and len(attempts) == 2:
+                    raise RuntimeError("simulated failure")
+                attempts.append(set(names))
+            bulk_delete(storage, names)
+
+        with (
+            mock.patch.object(deletecompetition, "FILE_BATCH_SIZE", 5),
+            mock.patch.object(deletecompetition, "bulk_delete", fail_on_third_match_log_batch),
+        ):
+            with self.assertRaisesMessage(RuntimeError, "simulated failure"):
+                call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+            deleted_first_run = set().union(*attempts)
+            self.assertEqual(len(deleted_first_run), 10)
+
+            fail = False
+            attempts.clear()
+            out = StringIO()
+            call_command("deletecompetition", competition.id, "--noinput", stdout=out)
+
+        self.assertEqual(attempts, [match_logs - deleted_first_run])
+        self.assertIn("Match logs: deleted 2/2", out.getvalue())
+        self.assertNotIn("Replay files: deleted", out.getvalue())
+        self.assertFalse(Competition.objects.filter(id=competition.id).exists())
 
     def test_deletecompetition_rerun_after_failure_deleting_rounds(self):
         calls = 0
