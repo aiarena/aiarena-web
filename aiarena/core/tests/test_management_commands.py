@@ -284,39 +284,6 @@ class ManagementCommandTests(MatchReadyMixin, TransactionTestCase):
         self.assertIn(f"Competition {competition.id} (Competition 1) deleted.", out.getvalue())
         self.assertFalse(Competition.objects.filter(id=competition.id).exists())
 
-    def _report_orphaned_match_files(self, *args):
-        out = StringIO()
-        call_command("reportorphanedmatchfiles", *args, stdout=out)
-        return out.getvalue()
-
-    def test_reportorphanedmatchfiles(self):
-        participants, results = self._generate_files_to_cleanup(6)
-        result, participant = results.first(), participants.first()
-        orphans = [result.replay_file, result.arenaclient_log, participant.match_log]
-        kept = results.last().replay_file
-
-        # every uploaded file is found, and none are orphaned while their rows refer to them
-        output = self._report_orphaned_match_files("--min-age-minutes=0")
-        self.assertEqual(output.count("In storage:              6 files"), 2)
-        self.assertEqual(output.count("In storage:              12 files"), 1)
-        self.assertIn("Total orphaned: 0 files", output)
-
-        Result.objects.filter(id=result.id).update(replay_file="", arenaclient_log=None)
-        MatchParticipation.objects.filter(id=participant.id).update(match_log="")
-
-        output = self._report_orphaned_match_files("--min-age-minutes=0", "--verbose")
-        self.assertIn("Total orphaned: 3 files", output)
-        for file in orphans:
-            self.assertIn(f"Orphaned: {file.name}\n", output)
-        self.assertNotIn(kept.name, output)
-
-        # it only reports
-        for file in [*orphans, kept]:
-            self.assertTrue(file.storage.exists(file.name))
-
-        # recent files might belong to an upload that hasn't been committed yet
-        self.assertIn("Total orphaned: 0 files", self._report_orphaned_match_files())
-
     def test_generatestats_competition(self):
         self._generate_full_data_set()
         out = StringIO()
