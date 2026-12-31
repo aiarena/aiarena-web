@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from constance import config
 
-from aiarena.core.management.commands import doglobalfilecleanup
+from aiarena.core.management.commands import deletecompetition, doglobalfilecleanup
 from aiarena.core.models import (
     Bot,
     Competition,
@@ -22,6 +22,7 @@ from aiarena.core.models import (
     User,
 )
 from aiarena.core.services import ladders
+from aiarena.core.storage import bulk_delete
 from aiarena.core.tests.test_mixins import MatchReadyMixin
 
 
@@ -283,6 +284,72 @@ class ManagementCommandTests(MatchReadyMixin, TransactionTestCase):
 
         self.assertIn(f"Competition {competition.id} (Competition 1) deleted.", out.getvalue())
         self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+
+    def _assert_deletecompetition_recovers_from(self, failure_patch, rounds_deleted_before_failure):
+        """Run deletecompetition with a failure part-way through, then check a re-run finishes the job."""
+        participants, results = self._generate_files_to_cleanup(12)  # two rounds
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+        rounds = Round.objects.filter(competition_id=competition.id)
+        round_count = rounds.count()
+        result_ids = [r.id for r in results]
+        files = [f for r in results for f in (r.replay_file, r.arenaclient_log)] + [p.match_log for p in participants]
+        files = [(f.storage, f.name) for f in files]
+
+        with failure_patch, self.assertRaisesMessage(RuntimeError, "simulated failure"):
+            call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        self.assertTrue(Competition.objects.filter(id=competition.id).exists())
+        self.assertEqual(rounds.count(), round_count - rounds_deleted_before_failure)
+        # any file that is still in storage must still have a row pointing to it, or a re-run couldn't find it
+        referenced = {
+            *Result.objects.values_list("replay_file", flat=True),
+            *Result.objects.values_list("arenaclient_log", flat=True),
+            *MatchParticipation.objects.values_list("match_log", flat=True),
+        }
+        for storage, name in files:
+            self.assertTrue(name in referenced or not storage.exists(name))
+
+        call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+        self.assertFalse(rounds.exists())
+        self.assertFalse(Result.objects.filter(id__in=result_ids).exists())
+        for storage, name in files:
+            self.assertFalse(storage.exists(name))
+
+    def test_deletecompetition_rerun_after_failure_deleting_files(self):
+        calls = 0
+
+        def fail_on_second_kind_of_file(storage, names):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated failure")
+            return bulk_delete(storage, names)
+
+        self._assert_deletecompetition_recovers_from(
+            mock.patch.object(deletecompetition, "bulk_delete", fail_on_second_kind_of_file),
+            rounds_deleted_before_failure=0,
+        )
+
+    def test_deletecompetition_rerun_after_failure_deleting_rounds(self):
+        calls = 0
+        real_atomic = deletecompetition.transaction.atomic
+
+        def fail_on_second_round():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated failure")
+            return real_atomic()
+
+        # replace the command's own reference, as Django uses transaction.atomic internally too
+        self._assert_deletecompetition_recovers_from(
+            mock.patch.object(deletecompetition, "transaction", mock.Mock(atomic=fail_on_second_round)),
+            rounds_deleted_before_failure=1,
+        )
 
     def test_generatestats_competition(self):
         self._generate_full_data_set()
