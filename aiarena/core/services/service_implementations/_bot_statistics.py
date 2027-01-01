@@ -157,7 +157,21 @@ class BotStatistics:
         # TODO: implement caching so that this runs quick enough to include in this job
         # BotStatistics._generate_graphs(self.participation)
 
-        participation.save()
+        # Only write the statistics: a round opening since this row was read may have changed other fields.
+        participation.save(
+            update_fields=[
+                "match_count",
+                "win_count",
+                "win_perc",
+                "loss_count",
+                "loss_perc",
+                "tie_count",
+                "tie_perc",
+                "crash_count",
+                "crash_perc",
+                "highest_elo",
+            ]
+        )
 
     def _recalculate_matchup_stats(self, participation: CompetitionParticipation):
         CompetitionBotMatchupStats.objects.filter(bot=participation).delete()

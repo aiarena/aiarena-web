@@ -20,6 +20,10 @@ standings of a closed competition are read from. Every matchmaker opens rounds t
 so divisions and the cycle mean the same thing whichever matchmaker runs. Don't create rounds
 directly.
 
+Results keep arriving while a round opens, and both write to the same participants. Submitting a
+result must save only the rating and statistics it changed: saving the whole row would put back the
+division and the most-recent-round mark as they were before the round opened.
+
 ## Round-robin
 
 A round's whole schedule, every pair within a division once, is created when the round opens.
