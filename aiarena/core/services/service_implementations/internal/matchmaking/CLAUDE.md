@@ -1,8 +1,25 @@
 # Matchmaking
 
-Deciding which ladder match a competition plays next and starting it, together with the round
-lifecycle and the division assignment that matchmaking depends on. Requested matches are not
-matchmaking: they are dispatched elsewhere and always go first.
+Deciding which bots of a competition play each other, together with the round lifecycle and the
+division assignment that this relies on. Requested matches are not matchmaking: they are dispatched
+elsewhere and always go first.
+
+## Playing a schedule is not matchmaking
+
+A matchmaker may schedule matches ahead of time, as unstarted matches of an open round. Starting them,
+and choosing which goes next, happens outside this package, and before the matchmaker is asked for
+anything. So that code must not depend on any one matchmaker: a schedule has to be played out even if
+the competition has since moved on to a matchmaker that didn't create it.
+
+Having a schedule is a matchmaker's choice, not something every matchmaker goes through. One that
+picks a pair only when an arena client asks should create and start the match in one go: left
+waiting, the pairing would go stale. What all ladder matches share is the round they belong to and
+the checks at the start.
+
+The oldest open round is played first. Within a round, matches between bots with bot data go first,
+since those bots can play only one match at a time, then matches whose bots have waited longest. Only
+the last few hours count for that, to keep the lookup cheap: bots idle for longer rank like bots that
+have never played.
 
 ## Every ladder match belongs to a round
 
@@ -29,12 +46,9 @@ lock, so it may have been paused or edited since.
 
 ## Round-robin
 
-A round's whole schedule, every pair within a division once, is created when the round opens.
-Matches are started from the oldest open round first. Within a round, matches between bots with bot
-data go first, since those bots can play only one match at a time, then matches whose bots have
-waited longest. Only the last few hours count for that, to keep the lookup cheap: bots idle for
-longer rank like bots that have never played. A new round is generated only when nothing in the open
-rounds can start and the competition is below its limit of active rounds.
+A round's whole schedule, every pair within a division once, is created when the round opens. A new
+round is generated only when nothing in the open rounds can start and the competition is below its
+limit of active rounds.
 
 ## Starting a match has one authority
 
@@ -53,6 +67,6 @@ raised is kept. Check preconditions before writing. For example, look for maps b
 round, or the competition gains an empty round.
 
 That transaction does not make requests for one competition take turns. Two arena clients asking at
-once are kept apart only by the rows round-robin locks as it goes: the rounds with unstarted matches
-and those matches, or the competition's bots when it opens a round. Code that locks none of them
-can't assume it sees the other request's match.
+once are kept apart only by the rows locked along the way: the rounds with unstarted matches and
+those matches when playing a schedule, or the competition's bots when round-robin opens a round. Code
+that locks none of them can't assume it sees the other request's match.

@@ -4,6 +4,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from constance import config
+from rest_framework.exceptions import APIException
 
 from aiarena.core.models import ArenaClient, Competition, Match, Result
 
@@ -13,6 +14,7 @@ from .internal.match_starter import MatchStarter
 from .internal.matches import CancelResult, cancel
 from .internal.matchmaking.round_robin import RoundRobin
 from .internal.matchmaking.rounds import update_round_if_completed
+from .internal.scheduled_match_starter import ScheduledMatchStarter
 
 
 logger = logging.getLogger(__name__)
@@ -22,6 +24,7 @@ class Matches:
     def __init__(self, bots_service: Bots, competitions_service: Competitions):
         self.bots_service = bots_service
         self.competitions_service = competitions_service
+        self.scheduled_match_starter = ScheduledMatchStarter(bots_service)
         self.round_robin = RoundRobin(bots_service, competitions_service)
 
     def cancel(self, match_id):
@@ -67,8 +70,13 @@ class Matches:
 
     def start_next_match_for_competition(self, requesting_ac: ArenaClient, competition: Competition):
         # LADDER MATCHES
-        match = self.round_robin.start_match_in_open_rounds(requesting_ac, competition)
+        match = self.scheduled_match_starter.start_match_in_open_rounds(requesting_ac, competition)
         if match is not None:
             return match  # a match was found - we're done
 
-        return self.round_robin.start_match_in_new_round(requesting_ac, competition)
+        # Nothing scheduled can start, so schedule more
+        new_round = self.round_robin.generate_round(competition)
+        match = self.scheduled_match_starter.start_match_in_round(requesting_ac, new_round)
+        if match is None:
+            raise APIException("Failed to start match. There might not be any available participants.")
+        return match
