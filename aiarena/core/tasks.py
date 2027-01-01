@@ -9,6 +9,8 @@ from statistics import quantiles
 from django.conf import settings
 from django.core import management
 from django.core.cache import caches
+from django.core.mail import get_connection
+from django.utils import timezone
 
 import boto3
 import sentry_sdk
@@ -21,7 +23,7 @@ from sentry_sdk.integrations.celery import CeleryIntegration
 from aiarena.celery import app
 from aiarena.core import traffic
 from aiarena.core.middleware import API_USAGE_KEY_PREFIX, raw_time_spent_in_queue_key
-from aiarena.core.models import ApiUsage, Competition
+from aiarena.core.models import ApiUsage, Competition, Email
 from aiarena.core.services import competitions
 from aiarena.core.utils import ReprJSONEncoder, monitoring_minute_key, sql
 from aiarena.loggers import logger
@@ -431,6 +433,24 @@ def generate_stats_graphsonly():
 @app.task(ignore_result=True)
 def refresh_patreon_tiers():
     management.call_command("refreshpatreontiers")
+
+
+@app.task(
+    ignore_result=True,
+    # SMTP failures are usually transient (timeouts, the server refusing a
+    # connection); retry with backoff rather than dropping the email.
+    autoretry_for=(OSError,),
+    retry_backoff=30,
+    max_retries=5,
+)
+def send_email(message):
+    """Send one queued email and mark its Email row sent (see
+    aiarena.core.email.CeleryEmailBackend)."""
+    with get_connection(settings.CELERY_EMAIL_BACKEND) as connection:
+        connection.send_messages([message])
+
+    email_ids = getattr(message, "aiarena_email_ids", [])
+    Email.objects.filter(id__in=email_ids).update(sent_at=timezone.now())
 
 
 @app.task(ignore_result=True)

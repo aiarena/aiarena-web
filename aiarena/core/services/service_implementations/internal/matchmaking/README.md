@@ -29,8 +29,9 @@ division and the most-recent-round mark as they were before the round opened.
 A round's whole schedule, every pair within a division once, is created when the round opens.
 Matches are started from the oldest open round first. Within a round, matches between bots with bot
 data go first, since those bots can play only one match at a time, then matches whose bots have
-waited longest. A new round is generated only when nothing in the open rounds can start and the
-competition is below its limit of active rounds.
+waited longest. Only the last few hours count for that, to keep the lookup cheap: bots idle for
+longer rank like bots that have never played. A new round is generated only when nothing in the open
+rounds can start and the competition is below its limit of active rounds.
 
 ## Starting a match has one authority
 

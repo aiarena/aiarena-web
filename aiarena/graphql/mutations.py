@@ -7,13 +7,11 @@
 # (This step happens in CI/CD too.)
 # =============================================================================
 
-from django.contrib.auth import authenticate, login, logout
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
 import graphene
 from constance import config
-from graphene_django.types import ErrorType
 from graphene_file_upload.scalars import Upload
 from graphql import GraphQLError
 from rest_framework.authtoken.models import Token
@@ -21,11 +19,10 @@ from rest_framework.authtoken.models import Token
 from aiarena.api.arenaclient.common.ac_coordinator import ACCoordinator
 from aiarena.api.arenaclient.common.exceptions import LadderDisabled
 from aiarena.api.arenaclient.common.result_submission_handler import process_competition_result, update_match_tags
-from aiarena.core.exceptions import BotUploadsDisabled, CompetitionClosed, CompetitionClosing, MatchRequestException
+from aiarena.core.exceptions import BotUploadsDisabled, MatchRequestException
 from aiarena.core.models import Match, Result, TemporaryUpload
 from aiarena.core.models.bot import Bot
 from aiarena.core.models.bot_race import BotRace
-from aiarena.core.models.competition import Competition
 from aiarena.core.models.competition_participation import CompetitionParticipation
 from aiarena.core.services import bots, supporters
 from aiarena.core.services.service_implementations._competition_trophies import (
@@ -34,6 +31,19 @@ from aiarena.core.services.service_implementations._competition_trophies import 
     check_competition_trophies,
 )
 from aiarena.core.services.service_implementations.internal.match_requests import handle_request_matches
+from aiarena.graphql.account_mutations import (
+    ActivateAccount,
+    ChangePassword,
+    PasswordSignIn,
+    Register,
+    RequestPasswordReset,
+    ResendActivationEmail,
+    ResetPassword,
+    SignOut,
+    UnlinkDiscord,
+    UnlinkPatreon,
+    UpdateAccountSettings,
+)
 from aiarena.graphql.common import (
     BaseMutation,
     CleanedInputMutation,
@@ -121,17 +131,6 @@ class UpdateCompetitionParticipationInput(CleanedInputType):
 
     class Meta:
         required_fields = ["bot", "competition"]
-
-    @staticmethod
-    def clean_competition(competition: Competition, info):
-        """Additional validation on the resolved Competition instance."""
-        if competition.status in ["closing"]:
-            raise CompetitionClosing
-
-        if competition.status in ["closed"]:
-            raise CompetitionClosed
-
-        return competition
 
 
 class UpdateCompetitionParticipation(CleanedInputMutation):
@@ -282,44 +281,6 @@ class UpdateBot(CleanedInputMutation):
             raise ValidationError(join_deep_errors_to_string(e))
 
         return cls(errors=[])
-
-
-class PasswordSignInInput(CleanedInputType):
-    username = graphene.String()
-    password = graphene.String()
-
-
-class PasswordSignIn(CleanedInputMutation):
-    class Meta:
-        input_class = PasswordSignInInput
-        # Anonymous by necessity: the caller is signing in, so they aren't
-        # authenticated yet at entry.
-        allow_anonymous = True
-
-    @classmethod
-    def perform_mutate(cls, info: graphene.ResolveInfo, input_object):
-        if user := authenticate(
-            username=input_object.username,
-            password=input_object.password,
-        ):
-            login(request=info.context, user=user)
-        else:
-            return cls(
-                errors=[
-                    ErrorType(
-                        field="__all__",
-                        messages=["Incorrect email or password"],
-                    )
-                ]
-            )
-
-        return cls(errors=[])
-
-
-class SignOut(BaseMutation):
-    def mutate(self, info: graphene.ResolveInfo) -> "SignOut":
-        logout(request=info.context)
-        return SignOut(errors=[])
 
 
 class RegenerateApiToken(BaseMutation):
@@ -514,18 +475,13 @@ class SubmitResult(CleanedInputMutation):
         match.result = result
         match.save()
 
-        # Update bot data if applicable (capture old paths for cleanup after commit)
-        old_bot_data_keys = []
+        # Update bot data if applicable (the Bot model deletes the replaced file after commit)
         match_is_requested = match.is_requested
         if p1.use_bot_data and p1.update_bot_data and not match_is_requested and input_object.bot1_data:
-            if p1.bot.bot_data:
-                old_bot_data_keys.append(p1.bot.bot_data.name)
             cls._copy_upload(input_object.bot1_data, p1.bot.bot_data)
             p1.bot.save()
 
         if p2.use_bot_data and p2.update_bot_data and not match_is_requested and input_object.bot2_data:
-            if p2.bot.bot_data:
-                old_bot_data_keys.append(p2.bot.bot_data.name)
             cls._copy_upload(input_object.bot2_data, p2.bot.bot_data)
             p2.bot.save()
 
@@ -547,15 +503,8 @@ class SubmitResult(CleanedInputMutation):
                 if upload is not None:
                     upload.delete_from_storage()
                     upload.delete()
-            # Delete old bot_data files that were replaced
-            storage = Bot._meta.get_field("bot_data").storage
-            for key in old_bot_data_keys:
-                storage.delete(key)
 
-        # Clean up after transaction commits. If we started deleting old files, and it fails in the middle,
-        # we can no longer go back to the old state (ie we deleted bot data for bot1, but failed when trying to delete
-        # bot data for bot2). This will leave orphaned files in S3, but will result in a correct and consistent state
-        # in the database overall.
+        # Clean up after transaction commits, so a rollback never leaves the result pointing at deleted uploads.
         transaction.on_commit(cleanup)
 
         return cls(result=result, errors=[])
@@ -799,8 +748,18 @@ class Mutation(graphene.ObjectType):
     upload_bot = UploadBot.Field()
     update_bot = UpdateBot.Field()
     update_competition_participation = UpdateCompetitionParticipation.Field()
+    # Account mutations (see account_mutations.py)
     password_sign_in = PasswordSignIn.Field()
     sign_out = SignOut.Field()
+    register = Register.Field()
+    activate_account = ActivateAccount.Field()
+    resend_activation_email = ResendActivationEmail.Field()
+    request_password_reset = RequestPasswordReset.Field()
+    reset_password = ResetPassword.Field()
+    change_password = ChangePassword.Field()
+    update_account_settings = UpdateAccountSettings.Field()
+    unlink_discord = UnlinkDiscord.Field()
+    unlink_patreon = UnlinkPatreon.Field()
     regenerate_api_token = RegenerateApiToken.Field()
     check_competition_trophies = CheckCompetitionTrophies.Field()
     award_competition_trophies = AwardCompetitionTrophies.Field()

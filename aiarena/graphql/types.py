@@ -10,7 +10,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from django.conf import settings
 from django.db.models import CharField, Count, F, IntegerField, OuterRef, Prefetch, Q, Subquery, Value
-from django.db.models.functions import Lower, TruncDate
+from django.db.models.functions import Coalesce, Lower, TruncDate
 from django.utils import timezone
 
 import django_filters
@@ -26,7 +26,7 @@ from aiarena.core import models
 from aiarena.core.models import BotRace, Match, MatchParticipation, Result, TemporaryUpload, User
 from aiarena.core.models.result import STEPS_PER_SECOND
 from aiarena.core.s3_helpers import get_file_s3_url_with_content_disposition
-from aiarena.core.services import ladders, match_requests, supporters, users
+from aiarena.core.services import arena_clients, ladders, match_requests, supporters, users
 from aiarena.core.services.service_implementations.internal.statistics.elo_graphs_generator import EloGraphsGenerator
 from aiarena.frontend.templatetags.url_utils import get_absolute_url
 from aiarena.frontend.views.bot_detail import RelativeResultFilter
@@ -175,6 +175,10 @@ class BotID(TypeModelChoice):
 
 
 class AwardSetItemType(DjangoObjectTypeWithUID):
+    trophy_icon_name = graphene.String()
+    trophy_icon_image = graphene.String()
+    trophy_condition = graphene.String()
+
     class Meta:
         model = models.AwardSetItem
         fields = [
@@ -182,6 +186,18 @@ class AwardSetItemType(DjangoObjectTypeWithUID):
             "trophy_icon",
         ]
         connection_class = CountingConnection
+
+    @staticmethod
+    def resolve_trophy_icon_name(root: models.AwardSetItem, info):
+        return root.trophy_icon.name if root.trophy_icon else None
+
+    @staticmethod
+    def resolve_trophy_icon_image(root: models.AwardSetItem, info):
+        return root.trophy_icon.image.url if root.trophy_icon and root.trophy_icon.image else None
+
+    @staticmethod
+    def resolve_trophy_condition(root: models.AwardSetItem, info):
+        return root.get_condition_display()
 
 
 class AwardSetType(DjangoObjectTypeWithUID):
@@ -501,6 +517,7 @@ class CompetitionParticipationType(DjangoObjectTypeWithUID):
         if not elo_data:
             last_updated = None
             datasets = []
+            round_starts = None
 
         else:
             xs_ms = [e[2].timestamp() * 1000 for e in elo_data]
@@ -1230,6 +1247,117 @@ class MapPoolID(TypeModelChoice):
     graphql_type = MapPoolType
 
 
+def with_result_list_relations(results):
+    """Newest-first results with everything a results table shows loaded up
+    front (match, winner, both participants and their bots), so listing them
+    doesn't cost queries per row."""
+    return (
+        results.order_by("-created")
+        .select_related(
+            "match",
+            "winner",
+            "submitted_by",
+        )
+        .prefetch_related(
+            Prefetch(
+                "match__matchparticipation_set",
+                queryset=models.MatchParticipation.objects.select_related(
+                    "bot",
+                    "bot__plays_race",
+                    "bot__user",
+                ).order_by("participant_number"),
+                to_attr="prefetched_participations",
+            )
+        )
+    )
+
+
+class ArenaClientType(DjangoObjectTypeWithUID):
+    """A machine that plays ladder matches for the arena."""
+
+    matches_1h = graphene.Int(required=True, description="Results this client submitted in the last hour")
+    matches_24h = graphene.Int(required=True, description="Results this client submitted in the last 24 hours")
+    assigned_matches = graphene.List(
+        graphene.NonNull("aiarena.graphql.MatchType"),
+        required=True,
+        description="Matches currently assigned to this client that don't have a result yet",
+    )
+    # A plain list of the latest results, not a paginated connection: a
+    # connection counts its whole queryset on every request, and a busy client
+    # has ~300k results, which made this page take ~20s in production. The old
+    # arena client page also showed only the latest 100.
+    recent_results = graphene.List(
+        graphene.NonNull("aiarena.graphql.ResultType"),
+        required=True,
+        description="The latest 100 results of matches assigned to this client, newest first",
+    )
+
+    # Arena clients are user accounts under the hood, so `fields` below is an
+    # explicit allowlist: nothing else on the account (email, login state,
+    # tokens, ...) may be exposed through this type.
+
+    class Meta:
+        model = models.ArenaClient
+        fields = [
+            "username",
+            "trusted",
+            "owner",
+        ]
+        filter_fields = []
+        connection_class = CountingConnection
+
+    @classmethod
+    def get_queryset(cls, queryset, info):
+        # Applies to node lookups and connections alike, so the counts below
+        # are always annotated, never fetched per client.
+        now = timezone.now()
+        return queryset.select_related("owner").annotate(
+            matches_1h=cls._results_submitted_since(now - timedelta(hours=1)),
+            matches_24h=cls._results_submitted_since(now - timedelta(hours=24)),
+        )
+
+    @staticmethod
+    def _results_submitted_since(since):
+        """Count of results the client submitted since `since`, as a subquery
+        whose WHERE clause holds the time limit, so Postgres reads only recent
+        results via the `created` index. A Count over the reverse relation with
+        a `filter=` puts the limit inside the aggregate instead, which joins and
+        sorts every result the client has ever submitted (millions of rows)."""
+        recent = (
+            Result.objects.filter(submitted_by_id=OuterRef("pk"), created__gte=since)
+            .order_by()
+            .values("submitted_by_id")
+            .annotate(n=Count("id"))
+            .values("n")
+        )
+        return Coalesce(Subquery(recent, output_field=IntegerField()), 0)
+
+    # The counts (matches_1h / matches_24h) are what the client
+    # *submitted*; the recent results are matches *assigned* to it. They differ
+    # by the client's timeouts: matches it was given but never reported back,
+    # which the system cancels with no submitter. Those show in the list (it's
+    # the client's match history) but aren't counted as matches it submitted.
+
+    @staticmethod
+    def resolve_assigned_matches(root: models.ArenaClient, info, **args):
+        return (
+            arena_clients.get_incomplete_assigned_matches_queryset(root)
+            .select_related("map", "round__competition", "requested_by")
+            .prefetch_related(
+                Prefetch(
+                    "matchparticipation_set",
+                    queryset=models.MatchParticipation.objects.select_related("bot", "bot__plays_race", "bot__user"),
+                    to_attr="prefetched_participations",
+                )
+            )
+            .order_by("started", "id")
+        )
+
+    @staticmethod
+    def resolve_recent_results(root: models.ArenaClient, info, **args):
+        return with_result_list_relations(arena_clients.get_assigned_matches_results_queryset(root))[:100]
+
+
 class NewsType(DjangoObjectTypeWithUID):
     class Meta:
         model = models.News
@@ -1358,6 +1486,65 @@ class TemporaryUploadType(DjangoObjectTypeWithUID):
 
 class TemporaryUploadID(TypeModelChoice):
     graphql_type = TemporaryUploadType
+
+
+def unfinished_matches(matches):
+    """`matches` that have no result yet, in queue order (running matches by
+    start time, then queued ones), with everything the queue shows loaded up
+    front so listing them doesn't cost queries per row."""
+    return (
+        matches.filter(result__isnull=True)
+        .select_related("map", "assigned_to")
+        .prefetch_related(
+            Prefetch(
+                "matchparticipation_set",
+                queryset=models.MatchParticipation.objects.select_related("bot"),
+                to_attr="prefetched_participations",
+            )
+        )
+        .order_by(F("started").asc(nulls_last=True), F("id").asc())
+    )
+
+
+class MatchQueueRoundType(graphene.ObjectType):
+    round = graphene.Field("aiarena.graphql.RoundsType", required=True)
+    matches = graphene.List(
+        graphene.NonNull("aiarena.graphql.MatchType"),
+        required=True,
+        description="The round's matches without a result yet, in queue order",
+    )
+
+    @staticmethod
+    def resolve_matches(root, info, **args):
+        return unfinished_matches(models.Match.objects.filter(round=root.round))
+
+
+class MatchQueueType(graphene.ObjectType):
+    """Every match waiting to be played or currently being played."""
+
+    # Plain lists rather than paginated connections: a single round can hold
+    # more unfinished matches than a connection page allows (100), and the
+    # queue is shown, and filtered, as a whole.
+
+    requested_matches = graphene.List(
+        graphene.NonNull("aiarena.graphql.MatchType"),
+        required=True,
+        description="Requested matches (those outside any round) without a result yet, in queue order",
+    )
+    rounds = graphene.List(
+        graphene.NonNull(MatchQueueRoundType),
+        required=True,
+        description="Incomplete rounds, oldest first, each with its unfinished matches",
+    )
+
+    @staticmethod
+    def resolve_requested_matches(root, info, **args):
+        return unfinished_matches(models.Match.objects.filter(round__isnull=True))
+
+    @staticmethod
+    def resolve_rounds(root, info, **args):
+        rounds = models.Round.objects.filter(complete=False).select_related("competition").order_by("id")
+        return [MatchQueueRoundType(round=round) for round in rounds]
 
 
 class StatsType(graphene.ObjectType):
@@ -1702,6 +1889,16 @@ class UserType(DjangoObjectTypeWithUID):
         return None  # Return None if no avatar exists. However, we probably want to return the default avatar.
 
 
+class SupporterTierType(graphene.ObjectType):
+    level = graphene.String(required=True)
+    name = graphene.String(required=True)
+    active_bot_participation_limit = graphene.Int(required=True)
+
+    @staticmethod
+    def resolve_active_bot_participation_limit(root: dict, info, **args):
+        return root["active_bots_limit"]
+
+
 class Viewer(graphene.ObjectType):
     # This is the private viewer user type.
     # Put data only the logged in user should be able view here.
@@ -1711,6 +1908,7 @@ class Viewer(graphene.ObjectType):
     email = graphene.String()
     active_bot_participations = graphene.Int()
     active_bot_participation_limit = graphene.Int()
+    active_bot_participation_discord_bonus = graphene.Int(required=True)
     request_matches_limit = graphene.Int(required=True)
     request_matches_count_left = graphene.Int(required=True)
     requested_matches = DjangoFilterConnectionField("aiarena.graphql.MatchType", filterset_class=MatchFilterSet)
@@ -1752,6 +1950,10 @@ class Viewer(graphene.ObjectType):
     @staticmethod
     def resolve_active_bot_participation_limit(root: models.User, info, **args):
         return supporters.get_active_bots_limit(root)
+
+    @staticmethod
+    def resolve_active_bot_participation_discord_bonus(root: models.User, info, **args):
+        return settings.MAX_USER_BOT_PARTICIPATIONS_ACTIVE_DISCORD_BONUS
 
     @staticmethod
     def resolve_request_matches_limit(root: models.User, info, **args):
@@ -1799,6 +2001,7 @@ class Viewer(graphene.ObjectType):
 
 
 class Query(graphene.ObjectType):
+    arena_clients = DjangoFilterConnectionField("aiarena.graphql.ArenaClientType")
     bot_race = DjangoFilterConnectionField("aiarena.graphql.BotRaceType")
     bots = DjangoFilterConnectionField("aiarena.graphql.BotType")
     competitions = DjangoFilterConnectionField("aiarena.graphql.CompetitionType")
@@ -1811,9 +2014,16 @@ class Query(graphene.ObjectType):
     rounds = DjangoFilterConnectionField("aiarena.graphql.RoundsType")
     stats = graphene.Field(StatsType)
     stats_for_admins = graphene.Field("aiarena.graphql.StatsForAdmins")
+    supporter_tiers = graphene.List(graphene.NonNull(SupporterTierType), required=True)
     users = DjangoFilterConnectionField("aiarena.graphql.UserType")
     viewer = graphene.Field("aiarena.graphql.Viewer")
     match_participations = DjangoFilterConnectionField("aiarena.graphql.MatchParticipationType")
+    match_queue = graphene.Field(MatchQueueType, required=True)
+
+    @staticmethod
+    def resolve_arena_clients(root, info, **args):
+        # Only clients currently in service, as the old arena clients page showed.
+        return models.ArenaClient.objects.filter(is_active=True).order_by("username")
 
     @staticmethod
     def resolve_bot_race(root, info, **args):
@@ -1847,34 +2057,23 @@ class Query(graphene.ObjectType):
 
     @staticmethod
     def resolve_results(root, info, **args):
-        return (
-            models.Result.objects.all()
-            .order_by("-created")
-            .select_related(
-                "match",
-                "winner",
-                "submitted_by",
-            )
-            .prefetch_related(
-                Prefetch(
-                    "match__matchparticipation_set",
-                    queryset=models.MatchParticipation.objects.select_related(
-                        "bot",
-                        "bot__plays_race",
-                        "bot__user",
-                    ).order_by("participant_number"),
-                    to_attr="prefetched_participations",
-                )
-            )
-        )
+        return with_result_list_relations(models.Result.objects.all())
 
     @staticmethod
     def resolve_rounds(root, info, **args):
         return models.Round.objects.all().order_by("-started")
 
     @staticmethod
+    def resolve_match_queue(root, info, **args):
+        return MatchQueueType()
+
+    @staticmethod
     def resolve_stats(root, info, **args):
         return StatsType()
+
+    @staticmethod
+    def resolve_supporter_tiers(root, info, **args):
+        return supporters.get_tiers()
 
     @staticmethod
     def resolve_stats_for_admins(

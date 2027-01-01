@@ -2,15 +2,17 @@ import os
 
 from django.core.exceptions import ValidationError
 from django.core.files import File
+from django.db import transaction
 from django.test import TestCase, TransactionTestCase
 
 from constance import config
 
-from aiarena import settings
+from aiarena.core.exceptions import CompetitionDeletionNotAllowed
 from aiarena.core.models import (
     Bot,
     Competition,
     CompetitionParticipation,
+    Game,
     Map,
     Match,
     Round,
@@ -18,7 +20,7 @@ from aiarena.core.models import (
 )
 from aiarena.core.models.bot_race import BotRace
 from aiarena.core.models.game_mode import GameMode
-from aiarena.core.services import match_requests
+from aiarena.core.services import match_requests, supporters
 from aiarena.core.tests.test_mixins import BaseTestMixin, FullDataSetMixin, LoggedInMixin, MatchReadyMixin
 from aiarena.core.tests.testing_utils import TestAssetPaths
 from aiarena.core.utils import calculate_md5
@@ -41,8 +43,9 @@ class BotTestCase(LoggedInMixin, TestCase):
         competition = self._create_game_mode_and_open_competition()
 
         # test max bots for user
+        active_bots_limit = supporters.get_active_bots_limit(self.regularUser1)
         for i in range(0, config.MAX_USER_BOT_COUNT):
-            if i < settings.MAX_USER_BOT_PARTICIPATIONS_ACTIVE_FREE_TIER:
+            if i < active_bots_limit:
                 self._create_active_bot_for_competition(competition.id, self.regularUser1, f"testbot{i}")
             else:
                 self._create_bot(self.regularUser1, f"testbot{i}")
@@ -71,25 +74,25 @@ class BotTestCase(LoggedInMixin, TestCase):
         cp.full_clean()
 
         """
-        Try to activate a bot for a user that already has 4 active participations
+        Try to activate a bot for a user that already has the maximum active participations
         """
         with self.assertRaisesMessage(
             ValidationError,
             "Too many active participations already exist for this user."
-            " You are allowed 4 active participations in competitions.",
+            f" You are allowed {active_bots_limit} active participations in competitions.",
         ):
             cp.active = True
             cp.full_clean()  # causes validation to run
 
         """
-        Try to join a bot to a new competition for a user that already has 4 active participations
+        Try to join a bot to a new competition for a user that already has the maximum active participations
         """
         game_mode = GameMode.objects.get()
         another_competition = self._create_open_competition(game_mode.id, name="Another Competition")
         with self.assertRaisesMessage(
             ValidationError,
             "Too many active participations already exist for this user."
-            " You are allowed 4 active participations in competitions.",
+            f" You are allowed {active_bots_limit} active participations in competitions.",
         ):
             cp = CompetitionParticipation.objects.create(competition=another_competition, bot=inactive_bot, active=True)
             cp.full_clean()  # causes validation to run
@@ -371,3 +374,36 @@ class CompetitionsTestCase(FullDataSetMixin, TransactionTestCase):
         a_terran_bot = Bot.objects.filter(plays_race=terran).first()
         cp = CompetitionParticipation.objects.create(bot=a_terran_bot, competition=competition)
         cp.full_clean()  # causes validation to run
+
+
+class CompetitionDeletionTestCase(TestCase):
+    """Competitions can only be deleted once their deletion_allowed flag is set."""
+
+    def setUp(self):
+        game = Game.objects.create(name="StarCraft II", map_file_extension=".SC2Map")
+        self.game_mode = GameMode.objects.create(name="Melee", game=game)
+        self.competition = Competition.objects.create(name="Competition 1", game_mode=self.game_mode)
+
+    def test_delete_refused_when_not_allowed(self):
+        # atomic so the aborted delete doesn't poison the test's own transaction
+        with self.assertRaises(CompetitionDeletionNotAllowed), transaction.atomic():
+            self.competition.delete()
+        self.assertTrue(Competition.objects.filter(id=self.competition.id).exists())
+
+    def test_queryset_delete_refused_when_not_allowed(self):
+        # atomic so the aborted delete doesn't poison the test's own transaction
+        with self.assertRaises(CompetitionDeletionNotAllowed), transaction.atomic():
+            Competition.objects.filter(id=self.competition.id).delete()
+        self.assertTrue(Competition.objects.filter(id=self.competition.id).exists())
+
+    def test_cascade_delete_refused_when_not_allowed(self):
+        # atomic so the aborted delete doesn't poison the test's own transaction
+        with self.assertRaises(CompetitionDeletionNotAllowed), transaction.atomic():
+            self.game_mode.delete()
+        self.assertTrue(Competition.objects.filter(id=self.competition.id).exists())
+
+    def test_delete_succeeds_when_allowed(self):
+        self.competition.deletion_allowed = True
+        self.competition.save()
+        self.competition.delete()
+        self.assertFalse(Competition.objects.filter(name="Competition 1").exists())
