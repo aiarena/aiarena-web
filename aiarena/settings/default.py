@@ -415,6 +415,22 @@ STATICFILES_DIRS = [
 # public media
 MEDIA_URL = "/media/"
 
+# S3 file storage. Only takes effect where the S3 backends are selected (production, and tests, which run against a
+# fake S3); that environment also sets the bucket names and credentials.
+AWS_S3_FILE_OVERWRITE = True
+AWS_PRIVATE_S3_FILE_OVERWRITE = True
+AWS_S3_REGION_NAME = "eu-central-1"
+AWS_S3_OBJECT_PARAMETERS = {"ACL": "private"}
+AWS_S3_ADDRESSING_STYLE = "virtual"
+AWS_PRIVATE_S3_ADDRESSING_STYLE = "virtual"
+AWS_S3_SIGNATURE_VERSION = "s3v4"
+AWS_PRIVATE_S3_SIGNATURE_VERSION = "s3v4"
+AWS_PRIVATE_S3_ENCRYPTION = True
+AWS_QUERYSTRING_AUTH = True
+AWS_QUERYSTRING_EXPIRE = 60 * 60
+AWS_LOCATION = "media/"
+AWS_PRIVATE_LOCATION = "private-media/"
+
 # Random scripts such as SQL
 SCRIPTS_ROOT = BASE_DIR / "scripts"
 
@@ -497,7 +513,7 @@ def get_discord_client_secret():
 
 DISCORD_CLIENT_ID = get_discord_client_id
 DISCORD_CLIENT_SECRET = get_discord_client_secret
-DISCORD_RETURN_URI = "/profile/"
+DISCORD_RETURN_URI = "/dashboard/profile/"
 
 # django wiki
 WIKI_ACCOUNT_HANDLING = True
@@ -613,7 +629,9 @@ TRACK_TASKS_MEMORY = True
 REQUEST_MONITORING_PREFIX = "request_monitoring"
 
 # User Settings
-MAX_USER_BOT_PARTICIPATIONS_ACTIVE_FREE_TIER = 4
+MAX_USER_BOT_PARTICIPATIONS_ACTIVE_DISCORD_BONUS = 1
+
+MAX_USER_BOT_PARTICIPATIONS_ACTIVE_FREE_TIER = 1
 MAX_USER_BOT_PARTICIPATIONS_ACTIVE_BRONZE_TIER = 4
 MAX_USER_BOT_PARTICIPATIONS_ACTIVE_SILVER_TIER = 8
 MAX_USER_BOT_PARTICIPATIONS_ACTIVE_GOLD_TIER = 16

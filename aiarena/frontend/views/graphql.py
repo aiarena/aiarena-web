@@ -15,6 +15,7 @@ class CustomGraphQLView(FileUploadGraphQLView):
     whitelisted_errors = [
         AIArenaException,
         ValidationError,
+        AccessDenied,
         GraphQLError,
     ]
 
@@ -27,7 +28,7 @@ class CustomGraphQLView(FileUploadGraphQLView):
     def _capture_sentry_exceptions(self, errors):
         for error in errors:
             exc = getattr(error, "original_error", None) or error
-            if isinstance(exc, AccessDenied):
+            if isinstance(exc, tuple(self.whitelisted_errors)):
                 continue
             if settings.DEBUG:
                 raise exc

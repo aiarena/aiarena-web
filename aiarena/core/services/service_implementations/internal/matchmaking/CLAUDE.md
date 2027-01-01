@@ -1,8 +1,25 @@
 # Matchmaking
 
-Deciding which ladder match a competition plays next and starting it, together with the round
-lifecycle and the division assignment that matchmaking depends on. Requested matches are not
-matchmaking: they are dispatched elsewhere and always go first.
+Deciding which bots of a competition play each other, together with the round lifecycle and the
+division assignment that this relies on. Requested matches are not matchmaking: they are dispatched
+elsewhere and always go first.
+
+## Playing a schedule is not matchmaking
+
+A matchmaker may schedule matches ahead of time, as unstarted matches of an open round. Starting them,
+and choosing which goes next, happens outside this package, and before the matchmaker is asked for
+anything. So that code must not depend on any one matchmaker: a schedule has to be played out even if
+the competition has since moved on to a matchmaker that didn't create it.
+
+Having a schedule is a matchmaker's choice, not something every matchmaker goes through. One that
+picks a pair only when an arena client asks should create and start the match in one go: left
+waiting, the pairing would go stale. What all ladder matches share is the round they belong to and
+the checks at the start.
+
+The oldest open round is played first. Within a round, matches between bots with bot data go first,
+since those bots can play only one match at a time, then matches whose bots have waited longest. Only
+the last few hours count for that, to keep the lookup cheap: bots idle for longer rank like bots that
+have never played.
 
 ## Every ladder match belongs to a round
 
@@ -20,6 +37,13 @@ standings of a closed competition are read from. Every matchmaker opens rounds t
 so divisions and the cycle mean the same thing whichever matchmaker runs. Don't create rounds
 directly.
 
+Results keep arriving while a round opens, and both write to the same participants. Submitting a
+result must save only the rating and statistics it changed: saving the whole row would put back the
+division and the most-recent-round mark as they were before the round opened. The same goes for
+recalculating statistics, which reads its participants long before it saves them, and for opening a
+round, which must save only the cycle and the number of divisions: an admin can edit the competition
+while a request holds its copy, and a pause or a matchmaker switch made meanwhile must survive.
+
 ## Two matchmakers, chosen per competition
 
 Each competition picks round-robin or stochastic, and can switch either way at any time; switching
@@ -32,11 +56,9 @@ telling the two apart afterwards.
 
 ## Round-robin
 
-A round's whole schedule, every pair within a division once, is created when the round opens.
-Matches are started from the oldest open round first. Within a round, matches between bots with bot
-data go first, since those bots can play only one match at a time, then matches whose bots have
-waited longest. A new round is generated only when nothing in the open rounds can start and the
-competition is below its limit of active rounds.
+A round's whole schedule, every pair within a division once, is created when the round opens. A new
+round is generated only when nothing in the open rounds can start and the competition is below its
+limit of active rounds.
 
 ## Stochastic: rounds become periods
 
@@ -118,9 +140,6 @@ Result submissions don't take the lock, so sealing and the last result of a peri
 would see the other as not yet done, and the round would never complete. Sealing therefore waits for
 results being written to the round's matches, and a completion check reads the round afresh. Keep
 both if either is touched.
-
-An admin can edit the competition while a request holds its copy. Opening a round saves only the
-fields it changes, so that a pause or a matchmaker switch made meanwhile survives.
 
 ## Exceptions don't roll back
 

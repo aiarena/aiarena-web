@@ -1,15 +1,17 @@
 import json
 from datetime import timedelta
 from io import StringIO
+from unittest import mock
 
 from django.core import serializers
+from django.core.files.base import ContentFile
 from django.core.management import CommandError, call_command
 from django.test import TransactionTestCase
 from django.utils import timezone
 
 from constance import config
 
-from aiarena.core.management.commands import doglobalfilecleanup
+from aiarena.core.management.commands import deletecompetition, doglobalfilecleanup
 from aiarena.core.models import (
     Bot,
     Competition,
@@ -17,9 +19,11 @@ from aiarena.core.models import (
     Match,
     MatchParticipation,
     Result,
+    Round,
     User,
 )
 from aiarena.core.services import ladders
+from aiarena.core.storage import bulk_delete
 from aiarena.core.tests.test_mixins import MatchReadyMixin
 
 
@@ -210,6 +214,171 @@ class ManagementCommandTests(MatchReadyMixin, TransactionTestCase):
             out = StringIO()
             call_command("finalizecompetition", "--competitionid", competition.id, stdout=out)
             self.assertIn(f"WARNING: Competition {competition.id} is already finalized. Skipping...", out.getvalue())
+
+    def test_deletecompetition_nonexistent(self):
+        with self.assertRaisesMessage(CommandError, "Competition with id 999999 does not exist."):
+            call_command("deletecompetition", "999999")
+
+    def test_deletecompetition_refused_when_deletion_not_allowed(self):
+        participants, results = self._generate_files_to_cleanup(6)
+        competition = Competition.objects.get(name="Competition 1")
+        replay_file = results.first().replay_file
+
+        with self.assertRaisesMessage(CommandError, "does not allow deletion"):
+            call_command("deletecompetition", competition.id, "--noinput")
+
+        # nothing should have been touched, including storage files
+        self.assertTrue(Competition.objects.filter(id=competition.id).exists())
+        self.assertTrue(Round.objects.filter(competition_id=competition.id).exists())
+        self.assertTrue(replay_file.storage.exists(replay_file.name))
+
+    def test_deletecompetition_cancelled_when_confirmation_does_not_match(self):
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+
+        out = StringIO()
+        with mock.patch("builtins.input", return_value="not the competition name"):
+            call_command("deletecompetition", competition.id, stdout=out)
+
+        self.assertIn("Deletion cancelled.", out.getvalue())
+        self.assertTrue(Competition.objects.filter(id=competition.id).exists())
+
+    def test_deletecompetition(self):
+        NUM_MATCHES = 6  # one full round for the 4 active bots in this fixture (see _generate_files_to_cleanup)
+        participants, results = self._generate_files_to_cleanup(NUM_MATCHES)
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+
+        # capture file references before deletion, since the rows won't exist afterwards to look them up again
+        replay_file = results.first().replay_file
+        arenaclient_log = results.first().arenaclient_log
+        match_log = participants.first().match_log
+        self.assertTrue(replay_file.storage.exists(replay_file.name))
+        self.assertTrue(arenaclient_log.storage.exists(arenaclient_log.name))
+        self.assertTrue(match_log.storage.exists(match_log.name))
+
+        out = StringIO()
+        with mock.patch("builtins.input", return_value=competition.name):
+            call_command("deletecompetition", competition.id, stdout=out)
+
+        self.assertIn(f"Competition {competition.id} (Competition 1) deleted.", out.getvalue())
+
+        self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+        self.assertFalse(Round.objects.filter(competition_id=competition.id).exists())
+        self.assertFalse(Match.objects.filter(round__competition_id=competition.id).exists())
+        self.assertFalse(CompetitionParticipation.objects.filter(competition_id=competition.id).exists())
+
+        # the replay, arena client log and match log files should have been removed from storage too
+        self.assertFalse(replay_file.storage.exists(replay_file.name))
+        self.assertFalse(arenaclient_log.storage.exists(arenaclient_log.name))
+        self.assertFalse(match_log.storage.exists(match_log.name))
+
+    def test_deletecompetition_noinput(self):
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+
+        out = StringIO()
+        call_command("deletecompetition", competition.id, "--noinput", stdout=out)
+
+        self.assertIn(f"Competition {competition.id} (Competition 1) deleted.", out.getvalue())
+        self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+
+    def test_deletecompetition_deletes_graphs(self):
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+        other_competition = Competition.objects.exclude(id=competition.id).first()
+
+        def save_graphs(participation):
+            graphs = [
+                participation.elo_graph,
+                participation.elo_graph_update_plot,
+                participation.winrate_vs_duration_graph,
+            ]
+            for graph in graphs:
+                graph.save("graph.png", ContentFile(b"x"), save=False)
+            participation.save()
+            return [(graph.storage, graph.name) for graph in graphs]
+
+        deleted = [file for p in competition.participations.all() for file in save_graphs(p)]
+        kept = save_graphs(other_competition.participations.first())
+        self.assertTrue(deleted)
+
+        call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        for storage, name in deleted:
+            self.assertFalse(storage.exists(name))
+        for storage, name in kept:
+            self.assertTrue(storage.exists(name))
+
+    def _assert_deletecompetition_recovers_from(self, failure_patch, rounds_deleted_before_failure):
+        """Run deletecompetition with a failure part-way through, then check a re-run finishes the job."""
+        participants, results = self._generate_files_to_cleanup(12)  # two rounds
+        competition = Competition.objects.get(name="Competition 1")
+        competition.deletion_allowed = True
+        competition.save()
+        rounds = Round.objects.filter(competition_id=competition.id)
+        round_count = rounds.count()
+        result_ids = [r.id for r in results]
+        files = [f for r in results for f in (r.replay_file, r.arenaclient_log)] + [p.match_log for p in participants]
+        files = [(f.storage, f.name) for f in files]
+
+        with failure_patch, self.assertRaisesMessage(RuntimeError, "simulated failure"):
+            call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        self.assertTrue(Competition.objects.filter(id=competition.id).exists())
+        self.assertEqual(rounds.count(), round_count - rounds_deleted_before_failure)
+        # any file that is still in storage must still have a row pointing to it, or a re-run couldn't find it
+        referenced = {
+            *Result.objects.values_list("replay_file", flat=True),
+            *Result.objects.values_list("arenaclient_log", flat=True),
+            *MatchParticipation.objects.values_list("match_log", flat=True),
+        }
+        for storage, name in files:
+            self.assertTrue(name in referenced or not storage.exists(name))
+
+        call_command("deletecompetition", competition.id, "--noinput", stdout=StringIO())
+
+        self.assertFalse(Competition.objects.filter(id=competition.id).exists())
+        self.assertFalse(rounds.exists())
+        self.assertFalse(Result.objects.filter(id__in=result_ids).exists())
+        for storage, name in files:
+            self.assertFalse(storage.exists(name))
+
+    def test_deletecompetition_rerun_after_failure_deleting_files(self):
+        calls = 0
+
+        def fail_on_second_kind_of_file(storage, names):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated failure")
+            return bulk_delete(storage, names)
+
+        self._assert_deletecompetition_recovers_from(
+            mock.patch.object(deletecompetition, "bulk_delete", fail_on_second_kind_of_file),
+            rounds_deleted_before_failure=0,
+        )
+
+    def test_deletecompetition_rerun_after_failure_deleting_rounds(self):
+        calls = 0
+        real_atomic = deletecompetition.transaction.atomic
+
+        def fail_on_second_round():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("simulated failure")
+            return real_atomic()
+
+        # replace the command's own reference, as Django uses transaction.atomic internally too
+        self._assert_deletecompetition_recovers_from(
+            mock.patch.object(deletecompetition, "transaction", mock.Mock(atomic=fail_on_second_round)),
+            rounds_deleted_before_failure=1,
+        )
 
     def test_generatestats_competition(self):
         self._generate_full_data_set()

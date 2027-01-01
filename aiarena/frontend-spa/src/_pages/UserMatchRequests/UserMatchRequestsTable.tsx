@@ -35,8 +35,9 @@ import { Link } from "react-router";
 import useStateWithLocalStorage from "@/_components/_hooks/useStateWithLocalStorage";
 import { RenderRace } from "@/_components/_display/RenderRace";
 import { ArrowDownCircleIcon } from "@heroicons/react/24/outline";
-import TagSummaryWithModal from "../Rework/Bot/BotResultsTable/TagSummaryModal";
+import TagSummaryWithModal from "../Bot/BotResultsTable/TagSummaryModal";
 import DownloadMap from "@/_components/_display/DownloadMap";
+import { formatGameTime } from "@/_lib/formatGameTime";
 
 interface UserMatchRequestsTableProps {
   viewer: UserMatchRequestsTable_viewer$key;
@@ -152,7 +153,7 @@ export default function UserMatchRequestsTable(
     () => [
       columnHelper.accessor((row) => row.id, {
         id: "id",
-        header: "ID",
+        header: "Match ID",
         cell: (info) => {
           const label = getIDFromBase64(info.getValue(), "MatchType") || "";
           const href = reverseUrl("match", { pk: getIDFromBase64(info.getValue(), "MatchType") });
@@ -292,7 +293,9 @@ export default function UserMatchRequestsTable(
 
         meta: { priority: 1 },
       }),
-      columnHelper.accessor((row) => row.result?.gameTimeFormatted ?? "", {
+      columnHelper.accessor(
+        (row) => formatGameTime(row.result?.gameTimeFormatted ?? ""),
+        {
         id: "gameTime",
         header: "Duration",
         enableSorting: false,

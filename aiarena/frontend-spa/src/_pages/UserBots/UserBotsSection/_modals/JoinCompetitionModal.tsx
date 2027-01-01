@@ -53,7 +53,7 @@ export default function JoinCompetitionModal({
       graphql`
         query JoinCompetitionModalCompetitionsQuery {
           competitions(
-            statusIn: ["open"]
+            statusIn: ["open", "created", "paused"]
             orderBy: "-date_created"
             first: 20
           ) {

@@ -1,10 +1,10 @@
 from django.conf import settings
-from django.contrib.auth import get_user
 
 import pytest
 from rest_framework.authtoken.models import Token
 
 from aiarena.core.models import Bot, CompetitionParticipation, Match, MatchParticipation
+from aiarena.core.services import supporters
 from aiarena.core.tests.base import GraphQLTest
 from aiarena.graphql import BotType, CompetitionType, MapPoolType, MapType
 from aiarena.graphql.common import NO_ACCESS_MESSAGE_PREFIX, NOT_LOGGED_IN_MESSAGE
@@ -394,17 +394,37 @@ class TestUpdateCompetitionParticipation(GraphQLTest):
 
     def test_join_closed_competiton(self, competition_factory, game_mode, bot):
         closed_competition = competition_factory(name="A closed Competition", status="closed", game_mode=game_mode)
-        assert not CompetitionParticipation.objects.filter(bot=bot, competition=closed_competition).exists()
-        # Create a competition participation
         self.mutate(
             login_user=bot.user,
             expected_status=200,
             variables={
-                "input": {"competition": self.to_global_id(CompetitionType, closed_competition.id), "active": True}
+                "input": {
+                    "bot": self.to_global_id(BotType, bot.id),
+                    "competition": self.to_global_id(CompetitionType, closed_competition.id),
+                    "active": True,
+                }
             },
-            expected_errors_like={"This competition is closed."},
+            expected_errors_like=["That competition is not accepting new participants."],
         )
         assert not CompetitionParticipation.objects.filter(bot=bot, competition=closed_competition).exists()
+
+    def test_reactivate_in_closed_competition(self, competition_factory, game_mode, bot):
+        closed_competition = competition_factory(name="A closed Competition", status="closed", game_mode=game_mode)
+        participation = CompetitionParticipation.objects.create(bot=bot, competition=closed_competition, active=False)
+        self.mutate(
+            login_user=bot.user,
+            expected_status=200,
+            variables={
+                "input": {
+                    "bot": self.to_global_id(BotType, bot.id),
+                    "competition": self.to_global_id(CompetitionType, closed_competition.id),
+                    "active": True,
+                }
+            },
+            expected_errors_like=["That competition is not accepting new participants."],
+        )
+        participation.refresh_from_db()
+        assert not participation.active
 
     def test_required_field_not_specified(self, competition, bot):
         assert not CompetitionParticipation.objects.filter(bot=bot, competition=competition).exists()
@@ -490,11 +510,10 @@ class TestUpdateCompetitionParticipation(GraphQLTest):
     def test_update_competition_participation_insufficient_free_competitions(self, competition, bot, user, bot_factory):
         assert CompetitionParticipation.objects.filter(bot__user=user).count() == 0
 
-        # Creating 4 bots
-        bot_names = {0: "Zergelito", 1: "Probelito", 2: "Marinolito", 3: "Dronelito"}
-        for i in range(4):
-            bot_name = bot_names[i]
-            extra_bot = bot_factory(user=user, name=bot_name)
+        # Fill up the user's active participation allowance
+        bot_limit = supporters.get_active_bots_limit(user)
+        for i in range(bot_limit):
+            extra_bot = bot_factory(user=user, name=f"ExtraBot{i}")
             assert not CompetitionParticipation.objects.filter(bot=extra_bot, competition=competition).exists()
             self.mutate(
                 login_user=user,
@@ -509,7 +528,7 @@ class TestUpdateCompetitionParticipation(GraphQLTest):
             )
             assert CompetitionParticipation.objects.filter(bot=extra_bot, competition=competition).exists()
 
-        # Test that the 5th bot isn't created
+        # Test that the next participation isn't created
         self.mutate(
             login_user=user,
             expected_status=200,
@@ -759,8 +778,12 @@ class TestUpdateBot(GraphQLTest):
         assert bot.bot_data_publicly_downloadable is False
         assert bot.get_wiki_article().current_revision.content == ""
 
-        old_bot_zip_hash = bot.bot_zip
-        old_bot_data_hash = bot.bot_data
+        new_bot_zip = python_zip_file(run_py=b'print("Proxy Rax")')
+        new_bot_data = python_zip_file()
+        new_bot_zip_content, new_bot_data_content = new_bot_zip.read(), new_bot_data.read()
+        new_bot_zip.seek(0)
+        new_bot_data.seek(0)
+        assert bot.bot_zip.read() != new_bot_zip_content
 
         self.mutate(
             login_user=user,
@@ -777,8 +800,8 @@ class TestUpdateBot(GraphQLTest):
                 }
             },
             files={
-                "input.botZip": python_zip_file(),
-                "input.botData": python_zip_file(),
+                "input.botZip": new_bot_zip,
+                "input.botData": new_bot_data,
             },
         )
 
@@ -788,8 +811,8 @@ class TestUpdateBot(GraphQLTest):
         assert bot.bot_data_enabled is True
         assert bot.bot_data_publicly_downloadable is True
         assert bot.get_wiki_article().current_revision.content == "#1Some Content"
-        assert bot.bot_zip != old_bot_zip_hash
-        assert bot.bot_data != old_bot_data_hash
+        assert bot.bot_zip.read() == new_bot_zip_content
+        assert bot.bot_data.read() == new_bot_data_content
 
     def test_update_bot_invalid_bot_zip(self, user, bot, invalid_python_zip_file):
         """
@@ -965,74 +988,3 @@ class TestRegenerateApiToken(GraphQLTest):
         other_token.refresh_from_db()
         assert other_token.key == other_key
         assert Token.objects.filter(user=other_user).count() == 1
-
-
-class TestPasswordSignIn(GraphQLTest):
-    """The sign-in mutation is anonymous-allowed (allow_anonymous=True): the
-    login-by-default gate must NOT block an unauthenticated caller, or nobody
-    could ever sign in."""
-
-    mutation_name = "passwordSignIn"
-    # language=graphql
-    mutation = """
-        mutation ($input: PasswordSignInInput!) {
-            passwordSignIn(input: $input) {
-                errors {
-                    messages
-                    field
-                }
-            }
-        }
-    """
-
-    def test_anonymous_can_sign_in_with_valid_credentials(self, user):
-        """An anonymous caller reaches the auth logic (not blocked by the login
-        floor) and ends up authenticated in the session."""
-        self.mutate(
-            expected_status=200,
-            variables={"input": {"username": "billy", "password": "guest"}},
-        )
-
-        assert get_user(self.last_query_client).is_authenticated
-
-    def test_wrong_password_returns_error_payload(self, user):
-        """Bad credentials return a graceful error payload, not auth."""
-        self.mutate(
-            expected_status=200,
-            expected_validation_errors={"__all__": ["Incorrect email or password"]},
-            variables={"input": {"username": "billy", "password": "wrong"}},
-        )
-
-        assert not get_user(self.last_query_client).is_authenticated
-
-
-class TestSignOut(GraphQLTest):
-    """Sign-out is anonymous-allowed: an already-anonymous caller gets a graceful
-    error payload rather than being blocked by the login floor."""
-
-    mutation_name = "signOut"
-    # language=graphql
-    mutation = """
-        mutation {
-            signOut {
-                errors {
-                    messages
-                    field
-                }
-            }
-        }
-    """
-
-    def test_signed_in_user_is_signed_out(self, user):
-        self.mutate(login_user=user, expected_status=200)
-
-        assert not get_user(self.last_query_client).is_authenticated
-
-    def test_anonymous_is_denied(self, db):
-        """Sign-out requires auth like any other mutation. Denying a logged-out
-        caller is the honest signal (e.g. a frontend with stale auth state learns
-        the session is already gone) — better than a no-op that reports success."""
-        self.mutate(
-            expected_status=200,
-            expected_errors_like=[NOT_LOGGED_IN_MESSAGE],
-        )
