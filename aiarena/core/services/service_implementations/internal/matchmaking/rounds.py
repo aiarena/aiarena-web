@@ -23,7 +23,8 @@ def open_round(competition: Competition) -> Round:
 
     if competition.rounds_this_cycle == 1:
         update_divisions(competition, new_round)
-    competition.save()
+    # Only write what changed here: the competition may have been paused or edited since it was read
+    competition.save(update_fields=["rounds_this_cycle", "n_divisions"])
 
     placed_participants = CompetitionParticipation.objects.only("id").filter(
         competition=competition, active=True, division_num__gte=CompetitionParticipation.MIN_DIVISION

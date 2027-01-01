@@ -19,6 +19,18 @@ def test_opens_the_next_round_and_saves_the_competition(open_competition, make_p
     assert saved.n_divisions == 2
 
 
+def test_keeps_changes_made_to_the_competition_since_it_was_read(open_competition):
+    """The coordinator reads the competition without locking it, so an admin can pause it meanwhile."""
+    Competition.objects.filter(id=open_competition.id).update(status="paused", max_active_rounds=7)
+
+    open_round(open_competition)
+
+    saved = Competition.objects.get(id=open_competition.id)
+    assert saved.status == "paused"
+    assert saved.max_active_rounds == 7
+    assert saved.rounds_this_cycle == 1
+
+
 def test_divisions_change_only_when_a_cycle_starts(open_competition, make_participant):
     open_competition.rounds_per_cycle = 2
     make_participant("bot1")

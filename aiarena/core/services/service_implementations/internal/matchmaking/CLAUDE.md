@@ -22,7 +22,10 @@ directly.
 
 Results keep arriving while a round opens, and both write to the same participants. Submitting a
 result must save only the rating and statistics it changed: saving the whole row would put back the
-division and the most-recent-round mark as they were before the round opened.
+division and the most-recent-round mark as they were before the round opened. The same goes for
+recalculating statistics, which reads its participants long before it saves them, and for opening a
+round, which must save only the cycle and the number of divisions: the competition was read without a
+lock, so it may have been paused or edited since.
 
 ## Round-robin
 

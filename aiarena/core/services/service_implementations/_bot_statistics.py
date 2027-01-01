@@ -23,6 +23,22 @@ class BotStatistics:
     # ignore these result types for the purpose of statistics generation
     _ignored_result_types = ["MatchCancelled", "InitializationError", "Error"]
 
+    # The participation fields written here. Only these may be saved: anything else on a participation,
+    # such as its rating or division, can have changed since the row was read.
+    _statistics_fields = [
+        "match_count",
+        "win_count",
+        "win_perc",
+        "loss_count",
+        "loss_perc",
+        "tie_count",
+        "tie_perc",
+        "crash_count",
+        "crash_perc",
+        "highest_elo",
+    ]
+    _graph_fields = ["elo_graph", "elo_graph_update_plot", "winrate_vs_duration_graph"]
+
     def update_stats_based_on_result(
         self,
         competition_participation: CompetitionParticipation,
@@ -107,7 +123,8 @@ class BotStatistics:
                     .aggregate(Max("resultant_elo"))["resultant_elo__max"]
                 )
                 self.generate_graphs(participation)
-        participation.save()
+        # The slug is rebuilt on every save, so this also picks up a renamed bot
+        participation.save(update_fields=[*self._statistics_fields, *self._graph_fields, "slug"])
 
     def generate_graphs(self, participation: CompetitionParticipation):
         graph1, graph2, graph3 = EloGraphsGenerator(participation).generate()
@@ -157,21 +174,7 @@ class BotStatistics:
         # TODO: implement caching so that this runs quick enough to include in this job
         # BotStatistics._generate_graphs(self.participation)
 
-        # Only write the statistics: a round opening since this row was read may have changed other fields.
-        participation.save(
-            update_fields=[
-                "match_count",
-                "win_count",
-                "win_perc",
-                "loss_count",
-                "loss_perc",
-                "tie_count",
-                "tie_perc",
-                "crash_count",
-                "crash_perc",
-                "highest_elo",
-            ]
-        )
+        participation.save(update_fields=self._statistics_fields)
 
     def _recalculate_matchup_stats(self, participation: CompetitionParticipation):
         CompetitionBotMatchupStats.objects.filter(bot=participation).delete()
