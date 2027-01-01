@@ -4,17 +4,19 @@ Deciding which bots of a competition play each other, together with the round li
 division assignment that this relies on. Requested matches are not matchmaking: they are dispatched
 elsewhere and always go first.
 
-## Playing a schedule is not matchmaking
+## A matchmaker creates matches; starting them is not its job
 
-A matchmaker may schedule matches ahead of time, as unstarted matches of an open round. Starting them,
-and choosing which goes next, happens outside this package, and before the matchmaker is asked for
-anything. So that code must not depend on any one matchmaker: a schedule has to be played out even if
-the competition has since moved on to a matchmaker that didn't create it.
+A matchmaker decides who plays whom and creates the matches, unstarted. Its caller starts them, so a
+matchmaker never starts a match itself.
+
+A matchmaker may schedule matches ahead of time, as unstarted matches of an open round. Choosing which
+of them goes next happens outside this package too, and before the matchmaker is asked for anything.
+So that code must not depend on any one matchmaker: a schedule has to be played out even if the
+competition has since moved on to a matchmaker that didn't create it.
 
 Having a schedule is a matchmaker's choice, not something every matchmaker goes through. One that
-picks a pair only when an arena client asks should create and start the match in one go: left
-waiting, the pairing would go stale. What all ladder matches share is the round they belong to and
-the checks at the start.
+picks a pair only when an arena client asks returns that one match, and the caller starts it in the
+same transaction or rolls it back: left waiting, the pairing would go stale.
 
 The oldest open round is played first. Within a round, matches between bots with bot data go first,
 since those bots can play only one match at a time, then matches whose bots have waited longest. Only
@@ -63,9 +65,9 @@ limit of active rounds.
 ## Stochastic: rounds become periods
 
 The stochastic matchmaker has no schedule. Each request scores every pair of free bots on skill,
-fairness and opponent variety and samples one, and the match is created and started in one go. Its
-rounds are periods, a UTC day each: the day's first match opens one. Divisions keep updating when a
-round opens, so they keep meaning standing, but they play no part in who meets whom.
+fairness and opponent variety, samples one and creates its match, which is started before the request
+ends. Its rounds are periods, a UTC day each: the day's first match opens one. Divisions keep updating
+when a round opens, so they keep meaning standing, but they play no part in who meets whom.
 
 A period accepts new matches until it is sealed, and only a sealed round can complete; otherwise a
 period would complete whenever its running matches happened to run out. Sealing happens whenever any
@@ -119,9 +121,10 @@ trusted-client rule and the list of a bot's running matches exist so that it can
 check stays the final word, because another competition can take a bot in between.
 
 The start check locks only the match, so two competitions starting matches for one bot at the same
-instant can both pass it. The stochastic matchmaker locks both bots before the check, always in the
-same order, which keeps stochastic competitions apart. Round-robin starts its scheduled matches
-without locking the bots, as it always has.
+instant can both pass it. The stochastic matchmaker therefore locks both bots, always in the same
+order, and looks again whether they are free before it creates their match; the locks last until the
+match has started, which keeps stochastic competitions apart. Round-robin's scheduled matches are
+started without locking the bots, as they always have been.
 
 ## One request at a time per competition, under the matchmaking lock
 

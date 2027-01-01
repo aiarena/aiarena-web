@@ -411,6 +411,7 @@ class DispatchTests(_MatchmakingTestCase):
 
         self.assertFalse(Round.objects.filter(competition=self.competition).exists())
         self.assertFalse(Match.objects.exists())
+        self.competition.refresh_from_db()  # as each request does
         self.assertEqual(self.competition.rounds_this_cycle, 0)
         self.assertIsNotNone(self._next_match().started)  # and nothing is in the way of the next request
 
@@ -437,8 +438,40 @@ class DispatchTests(_MatchmakingTestCase):
         with mock.patch.object(stochastic, "build_snapshot", snapshot_then_take_the_bot):
             match = self._next_match()
 
-        self.assertEqual(len(snapshots), 2)  # the first pick, with `taken`, failed to start
+        self.assertEqual(len(snapshots), 2)  # the first pick, with `taken`, was given up
         self.assertEqual(self._bots_of(match), {a, b})  # the one pair left that isn't a rematch
+
+    def test_no_period_is_opened_for_a_pick_whose_bot_was_taken(self):
+        taken, _ = self._bots(2)
+        other = self._competition("other")
+        outsider = self._bots(1, other)[0]
+        real_snapshot = stochastic.build_snapshot
+        picks = []
+
+        def snapshot_then_take_the_bot(*args, **kwargs):
+            snapshot = real_snapshot(*args, **kwargs)
+            if not picks:  # the first snapshot still shows the bot as free
+                self._play(self._period(other), taken, outsider, finish=False)
+            picks.append(choose_pair(snapshot, ScoringParams(), np.random.default_rng(0)))
+            return snapshot
+
+        with mock.patch.object(stochastic, "build_snapshot", snapshot_then_take_the_bot):
+            with self.assertRaises(NotEnoughAvailableBots):
+                self._next_match()
+
+        self.assertIsNotNone(picks[0])
+        self.assertIsNone(picks[1])
+        self.assertFalse(Round.objects.filter(competition=self.competition).exists())
+        self.assertEqual(self.competition.rounds_this_cycle, 0)
+
+    def test_the_matchmaker_leaves_starting_the_match_to_its_caller(self):
+        self._bots(2)
+
+        match = Stochastic().create_match(self.arenaclient, self.competition)
+
+        match.refresh_from_db()
+        self.assertIsNone(match.started)
+        self.assertIsNone(match.assigned_to)
 
     def test_a_paused_competition_starts_no_match_and_opens_no_period(self):
         self._bots(2)

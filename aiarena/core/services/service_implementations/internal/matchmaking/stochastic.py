@@ -1,8 +1,8 @@
 """
 The stochastic matchmaker: whenever an arena client asks for a match, score every pair of the
 competition's free bots on skill, fairness and opponent variety, and sample a pair, favouring high
-scores. There is no schedule; each match is created when it is picked and attached to the
-competition's period for the day.
+scores. There is no schedule; each match is created when it is picked, attached to the competition's
+period for the day, and left to the caller to start.
 """
 
 import logging
@@ -28,7 +28,7 @@ from aiarena.core.models import (
     Round,
 )
 
-from ..match_starter import MatchStarter, running_participations
+from ..match_starter import running_participations
 from ..matches import create
 from .rounds import open_round, reopen_period
 from .scoring import ScoringParams, sample, score_components
@@ -45,9 +45,9 @@ _HISTORY_MAX_AGE = timedelta(days=28)
 # while it holds too few. A competition in play fills its window well within the first.
 _WINDOW_SEARCH_START = timedelta(days=1)
 _WINDOW_SEARCH_GROWTH = 8
-# Pairs to try when a picked match fails to start, which only a race with another competition for
-# the same bot should cause.
-_START_ATTEMPTS = 3
+# Pairs to try when a picked bot turns out to be taken, which only a race with another competition for
+# the same bot can cause.
+_PICK_ATTEMPTS = 3
 
 
 @dataclass
@@ -90,15 +90,7 @@ def build_snapshot(competition: Competition, arenaclient: ArenaClient, params: S
     # Fairness: matches among the competition's last W·n/2, by start, whatever their result.
     window_games = _window_games(competition, bot_ids, max(1, round(params.fairness_window_games * n / 2)))
 
-    # A bot is busy while it plays a match of this competition: every bot plays one match at a time
-    # here, so that bots without bot data can't take every spare server on a small ladder. A bot with
-    # bot data is also busy while a match anywhere holds its data, as the match starter would refuse it.
-    data_bots = {p.bot.id for p in participations if p.bot.bot_data_enabled}
-    busy = {
-        bot_id
-        for bot_id, competition_id, holds_bot_data in running_participations(bot_ids.tolist())
-        if competition_id == competition.id or (holds_bot_data and bot_id in data_bots)
-    }
+    busy = _busy_bot_ids(competition, [p.bot for p in participations])
     candidates = np.array(
         [
             i
@@ -115,6 +107,22 @@ def build_snapshot(competition: Competition, arenaclient: ArenaClient, params: S
         candidates=candidates,
         since=_games_since(competition, bot_ids[candidates], params),
     )
+
+
+def _busy_bot_ids(competition: Competition, bots: list[Bot]) -> set[int]:
+    """
+    Which of the bots can't be picked now.
+
+    A bot is busy while it plays a match of this competition: every bot plays one match at a time
+    here, so that bots without bot data can't take every spare server on a small ladder. A bot with
+    bot data is also busy while a match anywhere holds its data, as the match starter would refuse it.
+    """
+    data_bots = {bot.id for bot in bots if bot.bot_data_enabled}
+    return {
+        bot_id
+        for bot_id, competition_id, holds_bot_data in running_participations([bot.id for bot in bots])
+        if competition_id == competition.id or (holds_bot_data and bot_id in data_bots)
+    }
 
 
 def _window_games(competition: Competition, bot_ids: np.ndarray, size: int) -> np.ndarray:
@@ -196,9 +204,7 @@ def _games_since(competition: Competition, candidate_ids: np.ndarray, params: Sc
     return np.where(np.isnan(since), never_met[:, None], since)
 
 
-def choose_pair(
-    snapshot: Snapshot, params: ScoringParams, rng: np.random.Generator, excluded: set[tuple[int, int]] = frozenset()
-) -> tuple[int, int] | None:
+def choose_pair(snapshot: Snapshot, params: ScoringParams, rng: np.random.Generator) -> tuple[int, int] | None:
     """Sample the bot ids of a pair to play, or None if no pair is allowed."""
     k, l = np.triu_indices(len(snapshot.candidates), 1)
     a, b = snapshot.candidates[k], snapshot.candidates[l]
@@ -209,9 +215,6 @@ def choose_pair(
     allowed = np.ones(len(a), dtype=bool)
     if len(snapshot.bot_ids) >= 3:
         allowed &= (since_a != 0) & (since_b != 0)
-    if excluded:
-        ids_a, ids_b = snapshot.bot_ids[a], snapshot.bot_ids[b]
-        allowed &= np.array([(x, y) not in excluded for x, y in zip(ids_a, ids_b)], dtype=bool)
     if not allowed.any():
         return None
     a, b, since_a, since_b = a[allowed], b[allowed], since_a[allowed], since_b[allowed]
@@ -230,10 +233,6 @@ def choose_pair(
     return int(snapshot.bot_ids[a[choice]]), int(snapshot.bot_ids[b[choice]])
 
 
-class _NotStarted(Exception):
-    """Rolls back a match that was created but couldn't start, and the period if it was opened for it."""
-
-
 class Stochastic:
     """
     The stochastic matchmaker. Its caller holds the competition's matchmaking lock, so requests for
@@ -243,7 +242,13 @@ class Stochastic:
     def __init__(self, rng: np.random.Generator | None = None):
         self._rng = rng
 
-    def start_match(self, requesting_ac: ArenaClient, competition: Competition) -> Match:
+    def create_match(self, requesting_ac: ArenaClient, competition: Competition) -> Match:
+        """
+        Pick a pair of free bots and create their match in today's period.
+
+        The caller starts the match in the same transaction, or rolls back what was written here: a
+        period never holds an unstarted match.
+        """
         # Every check comes before anything is written: the caller catches these exceptions inside
         # its transaction, so nothing written before them would be rolled back.
         if competition.is_paused:
@@ -258,18 +263,16 @@ class Stochastic:
         # A generator per request unless one was given: requests run in threads, which numpy's
         # generators can't be shared between.
         rng = self._rng if self._rng is not None else np.random.default_rng()
-        excluded = set()
-        for _ in range(_START_ATTEMPTS):
-            # Rebuilt for every attempt: a match that failed to start means the last one was out of date.
+        for _ in range(_PICK_ATTEMPTS):
+            # Rebuilt for every attempt: a bot that was taken means the last one was out of date.
             snapshot = build_snapshot(competition, requesting_ac, params)
-            pair = choose_pair(snapshot, params, rng, excluded)
+            pair = choose_pair(snapshot, params, rng)
             if pair is None:
                 break
-            match = self._start(competition, random.choice(maps), pair, requesting_ac)
+            match = self._create(competition, random.choice(maps), pair)
             if match is not None:
                 return match
-            logger.warning(f"Stochastic match between bots {pair} failed to start; trying another pair.")
-            excluded.add(pair)
+            logger.warning(f"One of the picked bots {pair} was taken by another competition; trying another pair.")
         raise NotEnoughAvailableBots()
 
     @staticmethod
@@ -295,31 +298,25 @@ class Stochastic:
         return period
 
     @classmethod
-    def _start(cls, competition: Competition, map: Map, pair: tuple[int, int], requesting_ac: ArenaClient):
+    def _create(cls, competition: Competition, map: Map, pair: tuple[int, int]) -> Match | None:
         """
-        Create the match in today's period and start it, or write nothing and return None.
-
-        A period never holds an unstarted match, so the round-robin step that starts unstarted matches
-        in open rounds only ever finds round-robin leftovers. Nor is a period opened for a match that
-        then doesn't start.
+        Create the match in today's period, or write nothing and return None if a bot was taken meanwhile.
         """
-        try:
-            with transaction.atomic():
-                period = cls._current_period(competition)
-                # Another competition may pick one of these bots at this moment, and a bot's data can
-                # be in one match only. Locking the bots, in one order so that two requests can't wait
-                # on each other, makes the later request's start check see the earlier one's match.
-                bots = {bot.id: bot for bot in Bot.objects.select_for_update().filter(id__in=pair).order_by("id")}
-                match = create(
+        with transaction.atomic():
+            period = cls._current_period(competition)
+            # Another competition may pick one of these bots at this moment, and a bot's data can be in
+            # one match only. Locking the bots, in one order so that two requests can't wait on each
+            # other, makes the later request see the earlier one's match.
+            bots = {bot.id: bot for bot in Bot.objects.select_for_update().filter(id__in=pair).order_by("id")}
+            if not _busy_bot_ids(competition, list(bots.values())):
+                return create(
                     period,
                     map,
                     bots[pair[0]],
                     bots[pair[1]],
                     require_trusted_arenaclient=competition.require_trusted_infrastructure,
                 )
-                if not MatchStarter.start(match, requesting_ac):
-                    raise _NotStarted()
-            return match
-        except _NotStarted:
-            competition.refresh_from_db()  # opening a period changed it in memory too
-            return None
+            # Also drops the period, if it was opened for this match, and the locks on the bots
+            transaction.set_rollback(True)
+        competition.refresh_from_db()  # opening a period changed it in memory too
+        return None

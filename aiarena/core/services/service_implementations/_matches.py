@@ -6,6 +6,7 @@ from django.utils import timezone
 from constance import config
 from rest_framework.exceptions import APIException
 
+from aiarena.core.exceptions import NotEnoughAvailableBots
 from aiarena.core.models import ArenaClient, Competition, Match, Result
 
 from .._bots import Bots
@@ -85,7 +86,13 @@ class Matches:
             return match  # a match was found - we're done
 
         if stochastic:
-            return self.stochastic.start_match(requesting_ac, competition)
+            # A match that can't start is rolled back, and so is the period if it was opened for it: a
+            # period never holds an unstarted match.
+            with transaction.atomic():
+                match = self.stochastic.create_match(requesting_ac, competition)
+                if not MatchStarter.start(match, requesting_ac):
+                    raise NotEnoughAvailableBots()
+            return match
 
         # Nothing scheduled can start, so schedule more
         new_round = self.round_robin.generate_round(competition)
