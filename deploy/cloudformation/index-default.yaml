@@ -107,6 +107,12 @@ Resources:
 
   s3LogsBucket:
     Type: AWS::S3::Bucket
+    Properties:
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoDeleteRule
+            Status: Enabled
+            ExpirationInDays: 30
 
   s3LogsBucketPolicy:
     Type: AWS::S3::BucketPolicy
@@ -130,6 +136,12 @@ Resources:
 
   ALBLogsBucket:
     Type: AWS::S3::Bucket
+    Properties:
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoDeleteRule
+            Status: Enabled
+            ExpirationInDays: 30
 
   ALBLogsBucketPolicy:
     Type: AWS::S3::BucketPolicy
