@@ -367,6 +367,20 @@ class CompetitionAdmin(admin.ModelAdmin):
             return False
         return super().has_delete_permission(request, obj)
 
+    def get_object(self, request, object_id, from_field=None):
+        obj = super().get_object(request, object_id, from_field)
+        if obj is not None and request.method == "POST":
+            # Saving locks the competition's row, and closing it then needs the matchmaking lock. Requests
+            # for matches take the two the other way round, so take the matchmaking lock first.
+            return competitions.lock_matchmaking(obj.pk)
+        return obj
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change and obj.is_closing:
+            # The status can be set in the form as well as with the button
+            competitions.seal_open_period(obj)
+
     def response_change(self, request, obj):
         if "_open-competition" in request.POST:
             error = obj.open()

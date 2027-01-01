@@ -84,6 +84,14 @@ class Competitions:
             return f"Cannot start closing a competition with a status of {competition.status}"
         competition.status = "closing"
         competition.save()
-        # A period still accepting matches would never complete, so the competition would never close.
-        seal_open_rounds(competition)
+        self.seal_open_period(competition)
         return None
+
+    def seal_open_period(self, competition: Competition):
+        """
+        Stop adding matches to a closing competition's open period, if it has one: still accepting
+        matches, it would never complete, so the competition would never close.
+
+        The caller holds the competition's matchmaking lock.
+        """
+        seal_open_rounds(competition)

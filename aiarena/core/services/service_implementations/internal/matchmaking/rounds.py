@@ -1,7 +1,7 @@
 from django.utils import timezone
 
 from aiarena.core.exceptions import CompetitionClosing, CompetitionPaused
-from aiarena.core.models import Competition, CompetitionParticipation, Match, Round
+from aiarena.core.models import Bot, Competition, CompetitionParticipation, Match, MatchParticipation, Round
 
 from .divisions import update_divisions
 
@@ -19,8 +19,6 @@ def open_round(competition: Competition, matchmaker: str = Competition.Matchmake
     if competition.is_closing:  # we should technically never hit this
         raise CompetitionClosing()
 
-    # Before changing the competition: sealing may complete a round, which refreshes the
-    # competition from the database.
     seal_open_rounds(competition)
 
     new_round = Round.objects.create(
@@ -58,9 +56,7 @@ def seal_open_rounds(competition: Competition):
 
     The caller holds the competition's matchmaking lock, so no request is adding a match meanwhile.
     """
-    for round in Round.objects.filter(competition=competition, accepts_new_matches=True):
-        # Completing the round may close the competition; let that update the caller's instance.
-        round.competition = competition
+    for round in _open_periods(competition):
         round.accepts_new_matches = False
         round.save(update_fields=["accepts_new_matches"])
         # A result being submitted right now holds its match's row until it commits, and it checked
@@ -68,7 +64,55 @@ def seal_open_rounds(competition: Competition):
         # its result; otherwise neither would complete the round. Matches still without a result
         # stay locked until this transaction ends, so their results will see the round sealed.
         list(Match.objects.select_for_update().filter(round=round, result=None).values_list("id", flat=True))
-        update_round_if_completed(round)
+        # Closing starts under the matchmaking lock too, so the caller's copy tells whether it has. Don't
+        # try to close otherwise: that locks the competition's row, which a result submission may be
+        # waiting for with its bots' rows locked, and the caller may go on to lock bots.
+        if _complete_if_done(round) and competition.is_closing:
+            competition.try_to_close()
+
+
+def seal_before_scheduling(competition: Competition):
+    """
+    Seal the competition's open period, for a request that then schedules a round and so locks its bots.
+
+    A result submission locks its bots' rows first and its match's last. Sealing locks matches, so lock
+    the bots playing them beforehand, in a submission's order: otherwise the two could deadlock.
+    """
+    if not _open_periods(competition).exists():
+        return
+    playing = (
+        MatchParticipation.objects.filter(
+            match__round__in=_open_periods(competition), match__started__isnull=False, match__result=None
+        )
+        .order_by("match_id", "participant_number")
+        .values_list("bot_id", flat=True)
+    )
+    for bot_id in list(playing):
+        Bot.objects.select_for_update().only("id").get(id=bot_id)  # one by one, to keep the order
+    seal_open_rounds(competition)
+
+
+def _open_periods(competition: Competition):
+    return Round.objects.filter(competition=competition, accepts_new_matches=True)
+
+
+def enter_round(competition: Competition, bots: list[Bot]):
+    """
+    Give the bots a division if they have none, and mark them as taking part in the most recent round.
+
+    For bots that start playing in a round that is already open. Without this, a bot that joined since
+    the last division update would play rated matches, yet be missing from the final standings.
+    """
+    participations = CompetitionParticipation.objects.filter(competition=competition, bot__in=bots)
+    for participation in participations:
+        if participation.division_num < CompetitionParticipation.MIN_DIVISION:
+            # The bottom division, until the next division update ranks it
+            participation.division_num = competition.n_divisions - 1 + CompetitionParticipation.MIN_DIVISION
+            participation.in_placements = participation.match_count < competition.n_placements
+        elif participation.participated_in_most_recent_round:
+            continue
+        participation.participated_in_most_recent_round = True
+        participation.save(update_fields=["division_num", "in_placements", "participated_in_most_recent_round"])
 
 
 def reopen_period(period: Round):
@@ -86,7 +130,16 @@ def reopen_period(period: Round):
 
 def update_round_if_completed(round: Round):
     """
-    If the round is sealed and all its matches have been run, mark it as complete
+    If the round is sealed and all its matches have been run, mark it as complete, and try to close
+    its competition.
+    """
+    if _complete_if_done(round):
+        round.competition.try_to_close()
+
+
+def _complete_if_done(round: Round) -> bool:
+    """
+    If the round is sealed and all its matches have been run, mark it as complete. Returns whether it did.
     """
     # Read afresh: the caller's copy may be from before the round was sealed.
     round.refresh_from_db(fields=["accepts_new_matches", "complete", "finished"])
@@ -96,7 +149,7 @@ def update_round_if_completed(round: Round):
 
     # An open period gets more matches; otherwise it would complete whenever its running matches ran out.
     if round.accepts_new_matches or _not_all_matches_have_a_result(round):
-        return
+        return False
 
     # Only if it is still sealed: the period may have been reopened since the check above.
     finished = timezone.now()
@@ -104,11 +157,9 @@ def update_round_if_completed(round: Round):
         complete=True, finished=finished
     )
     if not completed:
-        return
+        return False
     round.complete, round.finished = True, finished
-
-    # After completing the round, try to close the competition
-    round.competition.try_to_close()
+    return True
 
 
 def _not_all_matches_have_a_result(round: Round) -> bool:

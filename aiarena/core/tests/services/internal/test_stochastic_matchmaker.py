@@ -22,6 +22,7 @@ from aiarena.core.models import (
     User,
 )
 from aiarena.core.models.bot_race import BotRace
+from aiarena.core.services import ladders
 from aiarena.core.services.service_implementations._bots import BotsImpl
 from aiarena.core.services.service_implementations._competitions import Competitions
 from aiarena.core.services.service_implementations._matches import Matches
@@ -30,6 +31,7 @@ from aiarena.core.services.service_implementations.internal.matches import cance
 from aiarena.core.services.service_implementations.internal.matchmaking import stochastic
 from aiarena.core.services.service_implementations.internal.matchmaking.round_robin import RoundRobin
 from aiarena.core.services.service_implementations.internal.matchmaking.rounds import (
+    enter_round,
     open_round,
     reopen_period,
     seal_open_rounds,
@@ -41,7 +43,7 @@ from aiarena.core.services.service_implementations.internal.matchmaking.stochast
     build_snapshot,
     choose_pair,
 )
-from aiarena.core.tests.testing_utils import create_bot_for_competition
+from aiarena.core.tests.testing_utils import TestingClient, create_bot_for_competition
 
 
 STOCHASTIC = Competition.Matchmaker.STOCHASTIC
@@ -132,6 +134,22 @@ class RoundSealingTests(_MatchmakingTestCase):
         self.assertFalse(period.accepts_new_matches)
         self.assertFalse(period.complete)
         self.assertEqual(self.competition.status, "closing")
+
+        cancel(running.id, None)
+        self.competition.refresh_from_db()
+        self.assertEqual(self.competition.status, "closed")
+
+    def test_setting_the_status_to_closing_in_the_admin_form_seals_the_period_too(self):
+        bot1, bot2 = self._bots(2)
+        period = self._period()
+        running = self._play(period, bot1, bot2, finish=False)
+        admin = User.objects.create_superuser(username="admin", email="admin@test.com", password="x")
+        client = TestingClient(self.client)
+        client.login(admin)
+
+        client.set_competition_status(self.competition.id, "closing")
+        period.refresh_from_db()
+        self.assertFalse(period.accepts_new_matches)
 
         cancel(running.id, None)
         self.competition.refresh_from_db()
@@ -361,7 +379,7 @@ class DispatchTests(_MatchmakingTestCase):
         self.assertFalse(yesterday.accepts_new_matches)
         self.assertTrue(yesterday.complete)
 
-    def test_a_new_bot_plays_before_it_has_a_division(self):
+    def test_a_new_bot_gets_the_bottom_division_with_its_first_match(self):
         (veteran,) = self._bots(1)
         open_round(self.competition, STOCHASTIC)  # places the veteran in a division
         (newcomer,) = self._bots(1)
@@ -370,7 +388,39 @@ class DispatchTests(_MatchmakingTestCase):
 
         self.assertEqual(self._bots_of(match), {veteran, newcomer})
         newcomer_participation = CompetitionParticipation.objects.get(bot=newcomer)
-        self.assertEqual(newcomer_participation.division_num, CompetitionParticipation.DEFAULT_DIVISION)
+        self.assertEqual(newcomer_participation.division_num, self.competition.n_divisions)
+        self.assertTrue(newcomer_participation.participated_in_most_recent_round)
+        self.assertFalse(newcomer_participation.in_placements)  # the competition has no placement matches
+
+    def test_a_bot_that_joined_during_the_last_period_is_in_the_final_standings(self):
+        self.competition.rounds_per_cycle = 7
+        self.competition.save()
+        (veteran,) = self._bots(1)
+        open_round(self.competition, STOCHASTIC)
+        (newcomer, never_played) = self._bots(2)
+        CompetitionParticipation.objects.filter(bot=never_played).update(active=False)
+        match = self._next_match()
+
+        Competitions().start_closing(self.competition)
+        cancel(match.id, None)
+
+        self.competition.refresh_from_db()
+        self.assertEqual(self.competition.status, "closed")
+        standings = ladders.get_competition_display_full_rankings(self.competition)
+        self.assertEqual({participation.bot for participation in standings}, {veteran, newcomer})
+
+    def test_entering_a_round_keeps_the_division_of_a_bot_that_has_one(self):
+        (bot,) = self._bots(1)
+        participations = CompetitionParticipation.objects.filter(bot=bot)
+        participations.update(division_num=1, in_placements=True, participated_in_most_recent_round=False)
+        self.competition.n_divisions = 3
+
+        enter_round(self.competition, [bot])
+
+        participation = participations.get()
+        self.assertEqual(participation.division_num, 1)
+        self.assertTrue(participation.in_placements)
+        self.assertTrue(participation.participated_in_most_recent_round)
 
     def test_a_rematch_is_blocked_from_three_bots_up(self):
         a, b, c = self._bots(3)

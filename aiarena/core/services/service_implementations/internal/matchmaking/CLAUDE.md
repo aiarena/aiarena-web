@@ -39,6 +39,11 @@ standings of a closed competition are read from. Every matchmaker opens rounds t
 so divisions and the cycle mean the same thing whichever matchmaker runs. Don't create rounds
 directly.
 
+Every bot that plays in a round has a division and is marked as taking part in it; the final standings
+leave out any other. Round-robin gets this for free, as it schedules only bots that have a division when
+the round opens. A matchmaker that lets bots into an open round must see to it when it picks them: a bot
+without a division goes to the bottom one until the next division update ranks it.
+
 Results keep arriving while a round opens, and both write to the same participants. Submitting a
 result must save only the rating and statistics it changed: saving the whole row would put back the
 division and the most-recent-round mark as they were before the round opened. The same goes for
@@ -74,7 +79,8 @@ period would complete whenever its running matches happened to run out. Sealing 
 round opens, when the competition starts closing (or it would never close), and on every request of a
 competition that isn't stochastic (after a switch back, an open period would otherwise never complete
 and would count as an active round). Sealing a round with nothing running completes it straight
-away, so seal through the helper that does both.
+away, so seal through the helper that does both. Closing starts from more than one place, as an admin
+can also set the status by hand; each of them has to seal.
 
 A day has one period. If the competition leaves stochastic and returns within the day, the day's
 sealed period is reopened, completed or not, rather than a second one opened: a second would count as
@@ -134,20 +140,33 @@ take turns, and each sees what the one before it wrote: its match as running, th
 Starting to close a competition takes the lock too, because it seals. Anything else that seals or
 reopens a period, or decides from which bots are free, must hold it.
 
+A competition that has no match to start is rolled back before the next one is tried. That is what
+releases its lock: a GraphQL mutation runs in a transaction of its own, inside which the coordinator's
+is only a savepoint, and leaving a savepoint normally keeps its locks. Holding one competition's lock
+while waiting for another's could deadlock with a request that tries them in another order.
+
 The lock is its own thing, not the competition's row. Completing a round locks that row, to try
 closing the competition, from inside a result submission that already holds the rows of its bots; a
 request that held the competition's row while waiting for one of those bots would deadlock with it.
-Nothing but matchmaking takes the matchmaking lock, so holding it can't complete such a cycle.
+
+The order is: the matchmaking lock, then bots, then matches, then the competition's row. Whoever takes
+several of them keeps to it:
+- The admin form saves the competition, which locks its row, and may then close it, so it takes the
+  matchmaking lock before it reads the competition.
+- A result submission saves its bots, then its match, and completes the round last. So a request that
+  seals and goes on to schedule a round, which locks every bot, first locks the bots playing in the
+  period.
+- Sealing leaves the competition's row alone unless the competition is closing.
 
 Result submissions don't take the lock, so sealing and the last result of a period can cross: each
 would see the other as not yet done, and the round would never complete. Sealing therefore waits for
 results being written to the round's matches, and a completion check reads the round afresh. Keep
 both if either is touched.
 
-## Exceptions don't roll back
+## "Can't play now" rolls back
 
 The expected "can't play now" exceptions (no maps, paused or closing, not enough bots, too many
-active rounds) are caught inside the coordinator's transaction, so nothing is rolled back: anything
-written before such an exception is raised is kept. Check preconditions before writing, or write
-inside a savepoint that is rolled back. For example, look for maps before opening a round, or the
-competition gains an empty round.
+active rounds) end the attempt at that competition, and the coordinator rolls back whatever it wrote.
+So don't rely on anything written before one. Sealing is fine: the next request seals again, and what it
+seals completes as soon as a request gets to start a match. Still check preconditions before writing
+where it is easy, as other callers may not roll back.

@@ -254,6 +254,21 @@ class TestingClient:
         # we should be redirected back to the same page
         assert response.status_code == 302 and response.url == "."
 
+    def set_competition_status(self, competition_id: int, status: str):
+        """Set the status in the form itself, rather than with one of the buttons."""
+        competition = Competition.objects.get(id=competition_id)
+        url = reverse("admin:core_competition_change", args=(competition.pk,))
+        data = {
+            "status": status,
+            "name": competition.name,  # required by the form
+            "game_mode": competition.game_mode_id,  # required by the form
+            **_matchmaking_form_fields(competition),  # required by the form
+        }
+        response = self.django_client.post(url, data)
+
+        # we should be redirected back to the changelist
+        assert response.status_code == 302 and response.url == reverse("admin:core_competition_changelist")
+
     def cancel_matches(self, match_ids: list[int]):
         url = reverse("admin:core_match_changelist")
         data = {

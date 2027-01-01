@@ -10,16 +10,17 @@ from unittest import mock
 
 from django.core.cache import cache
 from django.db import connections, transaction
-from django.test import TransactionTestCase
+from django.test import Client, TransactionTestCase
 from django.utils import timezone
 
 from aiarena.api.arenaclient.common.ac_coordinator import ACCoordinator
-from aiarena.core.models import ArenaClient, Competition, Game, GameMode, Map, Match, Round, User
+from aiarena.core.models import ArenaClient, Bot, Competition, Game, GameMode, Map, Match, Round, User
 from aiarena.core.models.bot_race import BotRace
+from aiarena.core.services import competitions
 from aiarena.core.services.service_implementations.internal.matches import cancel, create
 from aiarena.core.services.service_implementations.internal.matchmaking import stochastic
 from aiarena.core.services.service_implementations.internal.matchmaking.rounds import seal_open_rounds
-from aiarena.core.tests.testing_utils import create_bot_for_competition
+from aiarena.core.tests.testing_utils import TestingClient, create_bot_for_competition
 
 
 # Long enough for a thread that isn't blocked to finish, short enough not to slow the suite.
@@ -170,3 +171,84 @@ class SealingAndResultsTests(_ConcurrencyTestCase):
         period.refresh_from_db()
         self.assertTrue(period.complete)
         self.assertEqual(Match.objects.filter(round=period, result=None).count(), 0)
+
+
+class LockOrderTests(_ConcurrencyTestCase):
+    """Two things that lock the same rows must take them in the same order, or Postgres aborts one of them."""
+
+    def _close_in_the_admin(self):
+        admin = User.objects.create_superuser(username="admin", email="admin@test.com", password="x")
+        client = TestingClient(Client())
+        client.login(admin)
+        return lambda: client.close_competition(self.competition.id)
+
+    def test_closing_in_the_admin_waits_for_a_request_that_opens_a_round(self):
+        close = self._close_in_the_admin()
+        request_has_its_snapshot, let_request_continue = threading.Event(), threading.Event()
+        real_snapshot = stochastic.build_snapshot
+
+        def snapshot_and_hold(*args, **kwargs):
+            request_has_its_snapshot.set()  # the request holds the matchmaking lock, and has yet to open the round
+            let_request_continue.wait(_TIMEOUT)
+            return real_snapshot(*args, **kwargs)
+
+        with mock.patch.object(stochastic, "build_snapshot", snapshot_and_hold):
+            request = _Thread(lambda: ACCoordinator.next_competition_match(self.arenaclients[0]))
+            request.start()
+            self.assertTrue(request_has_its_snapshot.wait(_TIMEOUT))
+            closing = _Thread(close)
+            closing.start()
+
+            closing.join(_BLOCKED_FOR)
+            self.assertTrue(closing.is_alive(), "closing didn't wait for the request")
+            let_request_continue.set()
+            match = request.finish()
+            closing.finish()
+
+        self.assertIsNotNone(match)
+        match.round.refresh_from_db()
+        self.assertFalse(match.round.accepts_new_matches)
+        self.competition.refresh_from_db()
+        self.assertEqual(self.competition.status, "closing")
+
+    def test_a_switch_back_to_round_robin_waits_for_a_result_being_submitted(self):
+        period, match = self._running_match_in_an_open_period()
+        Competition.objects.filter(id=self.competition.id).update(matchmaker=Competition.Matchmaker.ROUND_ROBIN)
+        bot_saved, let_submission_continue = threading.Event(), threading.Event()
+
+        def submit_result():
+            # As a result submission does: the bot's data first, the match last
+            with transaction.atomic():
+                Bot.objects.filter(id=self.bots[0].id).update(bot_data_md5hash="new")
+                bot_saved.set()
+                let_submission_continue.wait(_TIMEOUT)
+                cancel(match.id, None)
+
+        submission = _Thread(submit_result)
+        submission.start()
+        self.assertTrue(bot_saved.wait(_TIMEOUT))
+        request = _Thread(lambda: ACCoordinator.next_competition_match(self.arenaclients[0]))
+        request.start()
+
+        request.join(_BLOCKED_FOR)
+        self.assertTrue(request.is_alive(), "the request didn't wait for the submission")
+        let_submission_continue.set()
+        submission.finish()
+        next_match = request.finish()
+
+        period.refresh_from_db()
+        self.assertTrue(period.complete)
+        self.assertEqual(next_match.round.matchmaker, Competition.Matchmaker.ROUND_ROBIN)
+
+    def test_a_competition_without_a_match_to_start_is_unlocked_within_the_callers_transaction(self):
+        self.competition.pause()
+
+        def lock_matchmaking():
+            with transaction.atomic():
+                return competitions.lock_matchmaking(self.competition.id)
+
+        with transaction.atomic():  # as around a GraphQL mutation
+            self.assertIsNone(ACCoordinator.next_competition_match(self.arenaclients[0]))
+            other = _Thread(lock_matchmaking)
+            other.start()
+            self.assertEqual(other.finish(), self.competition)

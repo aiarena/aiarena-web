@@ -30,7 +30,7 @@ from aiarena.core.models import (
 
 from ..match_starter import running_participations
 from ..matches import create
-from .rounds import open_round, reopen_period
+from .rounds import enter_round, open_round, reopen_period
 from .scoring import ScoringParams, sample, score_components
 
 
@@ -309,6 +309,7 @@ class Stochastic:
             # other, makes the later request see the earlier one's match.
             bots = {bot.id: bot for bot in Bot.objects.select_for_update().filter(id__in=pair).order_by("id")}
             if not _busy_bot_ids(competition, list(bots.values())):
+                enter_round(competition, list(bots.values()))
                 return create(
                     period,
                     map,

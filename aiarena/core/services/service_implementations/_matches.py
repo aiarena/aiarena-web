@@ -14,7 +14,7 @@ from ._competitions import Competitions
 from .internal.match_starter import MatchStarter
 from .internal.matches import CancelResult, cancel
 from .internal.matchmaking.round_robin import RoundRobin
-from .internal.matchmaking.rounds import seal_open_rounds, update_round_if_completed
+from .internal.matchmaking.rounds import seal_before_scheduling, update_round_if_completed
 from .internal.matchmaking.stochastic import Stochastic
 from .internal.scheduled_match_starter import ScheduledMatchStarter
 
@@ -77,7 +77,7 @@ class Matches:
         if not stochastic:
             # A period stays open only while its competition is stochastic. After a switch back to
             # round-robin, an open period would never complete, and would count as an active round.
-            seal_open_rounds(competition)
+            seal_before_scheduling(competition)
 
         # Unstarted matches of open rounds first: round-robin's schedule, or after a switch to
         # stochastic, the leftovers of round-robin's last rounds. A period never holds any.
