@@ -1,5 +1,5 @@
 import os
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from itertools import batched
 
 from django.core.files.storage import FileSystemStorage, Storage
@@ -16,21 +16,18 @@ class BulkDeleteError(Exception):
     """Storage refused to delete some of the files in a bulk delete."""
 
 
-def bulk_delete(storage: Storage, names: Iterable[str]) -> Iterator[int]:
-    """Delete files by name, yielding the running total after each batch.
+def bulk_delete(storage: Storage, names: Iterable[str]) -> None:
+    """Delete files by name.
 
-    Lazy: nothing is deleted unless the result is iterated. Files that don't exist are not an error, so an
-    interrupted delete can be repeated. Raises BulkDeleteError if any file could not be deleted.
+    Files that don't exist are not an error, so an interrupted delete can be repeated. Raises BulkDeleteError if any
+    file could not be deleted.
     """
-    deleted = 0
     for batch in batched(names, S3_MAX_KEYS_PER_DELETE):
         if isinstance(storage, S3Boto3Storage):
             _delete_s3_objects(storage, batch)
         else:
             for name in batch:
                 storage.delete(name)
-        deleted += len(batch)
-        yield deleted
 
 
 def _delete_s3_objects(storage: S3Boto3Storage, names: Iterable[str]) -> None:

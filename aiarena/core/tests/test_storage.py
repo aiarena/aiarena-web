@@ -14,7 +14,7 @@ def test_bulk_delete_removes_only_the_named_files(model, field_name):
     for name in ("bulk/a", "bulk/b", "bulk/keep"):
         storage.save(name, ContentFile(b"x"))
 
-    assert list(bulk_delete(storage, ["bulk/a", "bulk/b", "bulk/missing"])) == [3]
+    bulk_delete(storage, ["bulk/a", "bulk/b", "bulk/missing"])
 
     assert not storage.exists("bulk/a")
     assert not storage.exists("bulk/b")
@@ -24,7 +24,7 @@ def test_bulk_delete_removes_only_the_named_files(model, field_name):
 def test_bulk_delete_batches_to_the_s3_limit():
     storage = Result._meta.get_field("replay_file").storage
     with mock.patch.object(storage.bucket, "delete_objects", return_value={}) as delete_objects:
-        assert list(bulk_delete(storage, (f"f{i}" for i in range(2001)))) == [1000, 2000, 2001]
+        bulk_delete(storage, (f"f{i}" for i in range(2001)))
     assert [len(c.kwargs["Delete"]["Objects"]) for c in delete_objects.call_args_list] == [1000, 1000, 1]
 
 
@@ -33,4 +33,4 @@ def test_bulk_delete_raises_when_s3_reports_a_failed_key():
     response = {"Errors": [{"Key": "media/a", "Code": "AccessDenied", "Message": "Access Denied"}]}
     with mock.patch.object(storage.bucket, "delete_objects", return_value=response):
         with pytest.raises(BulkDeleteError, match="1 of 2 files.*media/a: AccessDenied"):
-            list(bulk_delete(storage, ["a", "b"]))
+            bulk_delete(storage, ["a", "b"])

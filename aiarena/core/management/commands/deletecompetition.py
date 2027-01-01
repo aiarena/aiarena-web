@@ -1,9 +1,14 @@
+from itertools import batched
+
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection, transaction
 
 from aiarena.core.exceptions import CompetitionDeletionNotAllowed
 from aiarena.core.models import Competition, CompetitionParticipation, Match, MatchParticipation, Result, Round
 from aiarena.core.storage import bulk_delete
+
+
+FILE_BATCH_SIZE = 1000
 
 
 class Command(BaseCommand):
@@ -38,7 +43,7 @@ class Command(BaseCommand):
         match_count = Match.objects.filter(round__competition=competition).count()
         participation_count = CompetitionParticipation.objects.filter(competition=competition).count()
         storage_files = self._storage_files(competition)
-        file_counts = {label: names.count() for label, (_, names) in storage_files.items()}
+        file_counts = {label: rows.count() for label, (rows, _) in storage_files.items()}
 
         self.stdout.write("You are about to PERMANENTLY DELETE the following competition:")
         self.stdout.write(f"  ID:                  {competition.id}")
@@ -93,28 +98,34 @@ class Command(BaseCommand):
             self.stdout.flush()
 
     def _storage_files(self, competition):
-        """Maps a label for each kind of file to its storage and a queryset of the file names."""
+        """Maps a label for each kind of file to the rows that have one, and the field it's in."""
         results = Result.objects.filter(match__round__competition=competition)
         participations = MatchParticipation.objects.filter(match__round__competition=competition)
         return {
-            "Replay files": self._file_names(results, "replay_file"),
-            "Arena client logs": self._file_names(results, "arenaclient_log"),
-            "Match logs": self._file_names(participations, "match_log"),
-            "ELO graphs": self._file_names(competition.participations, "elo_graph"),
-            "ELO update plots": self._file_names(competition.participations, "elo_graph_update_plot"),
-            "Win rate graphs": self._file_names(competition.participations, "winrate_vs_duration_graph"),
+            "Replay files": self._rows_with_file(results, "replay_file"),
+            "Arena client logs": self._rows_with_file(results, "arenaclient_log"),
+            "Match logs": self._rows_with_file(participations, "match_log"),
+            "ELO graphs": self._rows_with_file(competition.participations, "elo_graph"),
+            "ELO update plots": self._rows_with_file(competition.participations, "elo_graph_update_plot"),
+            "Win rate graphs": self._rows_with_file(competition.participations, "winrate_vs_duration_graph"),
         }
 
-    def _file_names(self, queryset, field_name):
-        storage = queryset.model._meta.get_field(field_name).storage
-        names = queryset.exclude(**{field_name: ""}).exclude(**{f"{field_name}__isnull": True})
-        return storage, names.values_list(field_name, flat=True)
+    def _rows_with_file(self, queryset, field_name):
+        rows = queryset.exclude(**{field_name: ""}).exclude(**{f"{field_name}__isnull": True})
+        return rows, field_name
 
     def _delete_storage_files(self, storage_files, file_counts):
-        # The rows are left pointing at the deleted files, because they're about to be deleted themselves. If we get
-        # interrupted, they're what lets a re-run find the files again.
-        for label, (storage, names) in storage_files.items():
-            for deleted in bulk_delete(storage, names.iterator(chunk_size=1000)):
+        for label, (rows, field_name) in storage_files.items():
+            storage = rows.model._meta.get_field(field_name).storage
+            deleted = 0
+            files = rows.values_list("pk", field_name).iterator(chunk_size=FILE_BATCH_SIZE)
+            for batch in batched(files, FILE_BATCH_SIZE):
+                pks, names = zip(*batch)
+                bulk_delete(storage, names)
+                # Clear the names so a re-run carries on from here. This has to come after the files are deleted: until
+                # then, the names are the only way for a re-run to find them.
+                rows.model.objects.filter(pk__in=pks).update(**{field_name: ""})
+                deleted += len(batch)
                 self.stdout.write(f"{label}: deleted {deleted}/{file_counts[label]}")
                 # flush so progress shows up promptly even when stdout isn't a terminal
                 self.stdout.flush()
