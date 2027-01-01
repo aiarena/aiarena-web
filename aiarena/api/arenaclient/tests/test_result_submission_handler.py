@@ -5,14 +5,18 @@ import pytest
 
 from aiarena.api.arenaclient.common.result_submission_handler import process_competition_result
 from aiarena.core.models import CompetitionParticipation, Match, MatchParticipation, Result, Round
+from aiarena.core.services.service_implementations.internal.matchmaking.rounds import open_round
 
 
 @pytest.fixture
 def started_match(
     db, map, competition, bot, other_bot, competition_participation_user, competition_participation_other_user
 ):
-    """A running ladder match whose participants both played in the most recent round."""
-    CompetitionParticipation.objects.update(participated_in_most_recent_round=True, division_num=1)
+    """A running ladder match in the lower of two divisions."""
+    competition.n_divisions = 2
+    competition.save()
+    competition.open()
+    CompetitionParticipation.objects.update(participated_in_most_recent_round=True, division_num=2)
     match = Match.objects.create(map=map, round=Round.objects.create(competition=competition), started=timezone.now())
     MatchParticipation.objects.create(match=match, participant_number=1, bot=bot)
     MatchParticipation.objects.create(match=match, participant_number=2, bot=other_bot)
@@ -20,41 +24,42 @@ def started_match(
 
 
 @pytest.mark.parametrize("result_type", ["Player1Win", "Player2Win", "Tie"])
-def test_result_keeps_what_a_round_opening_meanwhile_wrote(
-    result_type, started_match, competition_participation_user, monkeypatch, settings, tmp_path
+def test_processing_a_result_saves_only_the_rating_and_statistics(
+    result_type, started_match, competition, competition_participation_user, competition_participation_other_user
 ):
-    """A round that opens after the submission has read the participants, but before it saves them,
-    must not have its division and most-recent-round changes undone."""
-    settings.MEDIA_ROOT = tmp_path
+    """Processing a result must leave the participants' other fields alone: they can have changed
+    since the result read the participants, for example because a round opened."""
+    playing, leaving = competition_participation_user, competition_participation_other_user
     result = Result(type=result_type, game_steps=1000, replay_file=SimpleUploadedFile("replay.SC2Replay", b"replay"))
     result.match = started_match
     result.save()
     started_match.result = result
     started_match.save()
 
-    adjust_elo = Result.adjust_elo
-
-    def open_round_then_adjust_elo(self):
-        # The participants are already loaded here, for their initial ratings
-        CompetitionParticipation.objects.filter(id=competition_participation_user.id).update(
-            participated_in_most_recent_round=False, division_num=2
-        )
-        adjust_elo(self)
-
-    monkeypatch.setattr(Result, "adjust_elo", open_round_then_adjust_elo)
+    # The result reads the participants once and keeps them, so from here on its copies are out of date
+    assert result.get_competition_participants == (playing, leaving)
+    CompetitionParticipation.objects.filter(id=leaving.id).update(active=False)
+    open_round(competition)
 
     process_competition_result(result, started_match.participant1, started_match.participant2)
 
-    participation = CompetitionParticipation.objects.get(id=competition_participation_user.id)
-    assert participation.participated_in_most_recent_round is False
-    assert participation.division_num == 2
+    playing.refresh_from_db()
+    leaving.refresh_from_db()
+    # With one bot left, the new round merged the divisions, and the bot that left isn't part of it
+    assert playing.division_num == 1
+    assert leaving.active is False
+    assert leaving.participated_in_most_recent_round is False
 
     # The result itself was still recorded
-    match_participation = started_match.participant1
-    assert participation.elo == match_participation.resultant_elo
-    assert participation.match_count == 1
-    assert participation.win_count == (result_type == "Player1Win")
-    assert participation.loss_count == (result_type == "Player2Win")
-    assert participation.tie_count == (result_type == "Tie")
-    assert participation.win_perc == (100 if result_type == "Player1Win" else 0)
-    assert participation.highest_elo == participation.elo
+    assert playing.elo == started_match.participant1.resultant_elo
+    assert leaving.elo == started_match.participant2.resultant_elo
+    for participation, win_type, loss_type in [
+        (playing, "Player1Win", "Player2Win"),
+        (leaving, "Player2Win", "Player1Win"),
+    ]:
+        assert participation.match_count == 1
+        assert participation.win_count == (result_type == win_type)
+        assert participation.loss_count == (result_type == loss_type)
+        assert participation.tie_count == (result_type == "Tie")
+        assert participation.win_perc == (100 if result_type == win_type else 0)
+        assert participation.highest_elo == participation.elo
