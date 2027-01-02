@@ -20,7 +20,7 @@ from aiarena.core.models import (
 )
 from aiarena.core.models.bot_race import BotRace
 from aiarena.core.models.game_mode import GameMode
-from aiarena.core.services import match_requests, supporters
+from aiarena.core.services import competitions, match_requests, supporters
 from aiarena.core.tests.test_mixins import BaseTestMixin, FullDataSetMixin, LoggedInMixin, MatchReadyMixin
 from aiarena.core.tests.testing_utils import TestAssetPaths
 from aiarena.core.utils import calculate_md5
@@ -285,7 +285,7 @@ class CompetitionsTestCase(FullDataSetMixin, TransactionTestCase):
         # start a new round
         self._post_to_matches()
 
-        competition1.start_closing()
+        competitions.start_closing(competition1)
 
         # Activating a bot should now fail
         with self.assertRaisesMessage(ValidationError, "That competition is not accepting new participants."):

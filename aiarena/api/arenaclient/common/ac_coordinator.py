@@ -49,32 +49,37 @@ class ACCoordinator:
 
     @staticmethod
     def next_competition_match(arenaclient: ArenaClient):
-        competition_ids = ACCoordinator._get_competition_priority_order()
-        for id in competition_ids:
-            competition = Competition.objects.get(id=id)
-            # This excludes non-trusted clients from competitions requiring trusted infrastructure
-            if arenaclient.trusted or competition.require_trusted_infrastructure == arenaclient.trusted:
-                # this atomic block is done inside the for loop so that we don't hold onto a lock for a single competition
-                with transaction.atomic():
-                    # this call will apply a select for update, so we do it inside an atomic block
-                    has_matches = competitions.check_has_matches_to_play_and_apply_locks(competition)
-
-                    if has_matches:
-                        try:
-                            match = matches.start_next_match_for_competition(arenaclient, competition)
-
-                            return match
-                        except (
-                            NoMaps,
-                            NotEnoughAvailableBots,
-                            MaxActiveRounds,
-                            CompetitionPaused,
-                            CompetitionClosing,
-                        ) as e:
-                            logger.debug(f"Skipping competition {id}: {e}")
-                            continue
+        for id in ACCoordinator._get_competition_priority_order():
+            with transaction.atomic():
+                match = ACCoordinator._start_match_in_competition(arenaclient, id)
+                if match is not None:
+                    return match
+                # Rolling back releases the competition's locks before the next one is tried, also when
+                # this runs inside a caller's transaction, as it does for a GraphQL mutation.
+                transaction.set_rollback(True)
 
         return None
+
+    @staticmethod
+    def _start_match_in_competition(arenaclient: ArenaClient, competition_id: int) -> Match | None:
+        # Requests for one competition take turns on this lock, each seeing what the one before it wrote
+        competition = competitions.lock_matchmaking(competition_id)
+        # This excludes non-trusted clients from competitions requiring trusted infrastructure
+        if not (arenaclient.trusted or competition.require_trusted_infrastructure == arenaclient.trusted):
+            return None
+        if not competitions.has_enough_participants(competition):
+            return None
+        try:
+            return matches.start_next_match_for_competition(arenaclient, competition)
+        except (
+            NoMaps,
+            NotEnoughAvailableBots,
+            MaxActiveRounds,
+            CompetitionPaused,
+            CompetitionClosing,
+        ) as e:
+            logger.debug(f"Skipping competition {competition_id}: {e}")
+            return None
 
     @staticmethod
     def next_new_match(arenaclient: ArenaClient):

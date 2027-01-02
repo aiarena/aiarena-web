@@ -5,8 +5,8 @@ from django.utils import timezone
 import pytest
 
 from aiarena.core.models import CompetitionParticipation, Match, MatchParticipation, Round
-from aiarena.core.services.service_implementations import _matches
-from aiarena.core.services.service_implementations._matches import _last_ladder_match_starts
+from aiarena.core.services.service_implementations.internal import scheduled_match_starter
+from aiarena.core.services.service_implementations.internal.scheduled_match_starter import _last_ladder_match_starts
 
 
 @pytest.fixture
@@ -82,7 +82,7 @@ def test_matches_outside_the_window_are_ignored(make_bot, make_match):
     now = timezone.now()
     recent_start = now - timedelta(minutes=5)
     make_match(recent_bot, recent_bot, started=recent_start)
-    make_match(old_bot, old_bot, started=now - _matches._LAST_MATCH_WINDOW - timedelta(minutes=1))
+    make_match(old_bot, old_bot, started=now - scheduled_match_starter._LAST_MATCH_WINDOW - timedelta(minutes=1))
 
     assert _last_ladder_match_starts([recent_bot.id, old_bot.id]) == {recent_bot.id: recent_start}
 
@@ -90,9 +90,9 @@ def test_matches_outside_the_window_are_ignored(make_bot, make_match):
 def test_start_time_exactly_on_the_window_boundary(make_bot, make_match, monkeypatch):
     bot1, bot2 = make_bot("bot1"), make_bot("bot2")
     now = timezone.now()
-    boundary = now - _matches._LAST_MATCH_WINDOW
+    boundary = now - scheduled_match_starter._LAST_MATCH_WINDOW
     make_match(bot1, bot2, started=boundary)
-    monkeypatch.setattr(_matches.timezone, "now", lambda: now)
+    monkeypatch.setattr(scheduled_match_starter.timezone, "now", lambda: now)
 
     assert _last_ladder_match_starts([bot1.id, bot2.id]) == {bot1.id: boundary, bot2.id: boundary}
 

@@ -248,10 +248,11 @@ class Result(models.Model, LockableModelMixin):
 
     def _apply_elo_delta(self, delta, sp1, sp2):
         delta = int(round(delta))
+        # Only write the rating: a round opening since these rows were read may have changed other fields.
         sp1.elo += delta
-        sp1.save()
+        sp1.save(update_fields=["elo"])
         sp2.elo -= delta
-        sp2.save()
+        sp2.save(update_fields=["elo"])
 
     @staticmethod
     def calculate_result_cause(result_type):

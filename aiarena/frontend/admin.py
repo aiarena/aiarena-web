@@ -337,6 +337,7 @@ class CompetitionAdmin(admin.ModelAdmin):
         "date_opened",
         "date_closed",
         "status",
+        "matchmaker",
         "max_active_rounds",
         "interest",
     )
@@ -366,6 +367,20 @@ class CompetitionAdmin(admin.ModelAdmin):
             return False
         return super().has_delete_permission(request, obj)
 
+    def get_object(self, request, object_id, from_field=None):
+        obj = super().get_object(request, object_id, from_field)
+        if obj is not None and request.method == "POST":
+            # Saving locks the competition's row, and closing it then needs the matchmaking lock. Requests
+            # for matches take the two the other way round, so take the matchmaking lock first.
+            return competitions.lock_matchmaking(obj.pk)
+        return obj
+
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        if change and obj.is_closing:
+            # The status can be set in the form as well as with the button
+            competitions.seal_open_period(obj)
+
     def response_change(self, request, obj):
         if "_open-competition" in request.POST:
             error = obj.open()
@@ -385,7 +400,7 @@ class CompetitionAdmin(admin.ModelAdmin):
                 self.message_user(request, error, level=messages.ERROR)
             return HttpResponseRedirect(".")
         elif "_close-competition" in request.POST:
-            error = obj.start_closing()
+            error = competitions.start_closing(obj)
             if error is None:
                 self.message_user(request, "This competition is now closing.")
             else:
@@ -617,8 +632,10 @@ class RoundAdmin(admin.ModelAdmin):
         "started",
         "finished",
         "complete",
+        "matchmaker",
+        "accepts_new_matches",
     )
-    list_filter = ("competition", "started", "finished", "complete")
+    list_filter = ("competition", "started", "finished", "complete", "matchmaker")
     list_select_related = ["competition"]
 
 
